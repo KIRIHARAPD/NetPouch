@@ -1,0 +1,72 @@
+# Dart and Flutter generated files
+.dart_tool/
+.packages
+.pub/
+.pub-cache/
+.flutter-plugins
+.flutter-plugins-dependencies
+build/
+coverage/
+doc/api/
+app.*.symbols
+app.*.map.json
+
+# IDE and editor local state
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Android local configuration and generated files
+android/.gradle/
+android/captures/
+android/local.properties
+android/key.properties
+android/app/debug/
+android/app/profile/
+android/app/release/
+.kotlin/
+
+# Apple generated files and dependencies
+**/Pods/
+**/.symlinks/
+**/xcuserdata/
+**/*.xcuserstate
+ios/Flutter/.last_build_id
+ios/Flutter/Generated.xcconfig
+ios/Flutter/flutter_export_environment.sh
+ios/Flutter/App.framework/
+ios/Flutter/Flutter.framework/
+ios/Flutter/Flutter.podspec
+ios/Runner/GeneratedPluginRegistrant.*
+
+# Desktop Flutter generated files
+windows/flutter/ephemeral/
+linux/flutter/ephemeral/
+macos/Flutter/ephemeral/
+
+# Local secrets and signing material
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.mobileprovision
+.aws/
+.codex/
+
+# Logs and local preview artifacts
+*.log
+.browser-preview/
+
+# Keep app dependency lockfiles (pubspec.lock and Podfile.lock) tracked.
