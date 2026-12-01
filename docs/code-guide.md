@@ -1,0 +1,51 @@
+# 当前代码阅读顺序
+
+手写代码中的中文注释说明职责、关键步骤和限制。后续新增代码遵循同一约定；Flutter 和插件生成文件保持原样。
+
+| 入口或模块 | 功能和目的 |
+| --- | --- |
+| `lib/main.dart`、`app/app.dart` | 启动 Flutter，设置应用主题和启动页 |
+| `app/app_bootstrap.dart` | 获取身份锁、恢复本机清单、准备网络、创建运行时，处理重试和退出 |
+| `app/app_runtime.dart` | 持有 HTTP、发布器、发现器及发现记录管理器，统一管理生命周期 |
+| `core/discovery/` | 核验候选地址，隔离旧结果，按终端 ID 合并多条服务记录 |
+| `features/workspace/terminal_selection_view_model.dart` | 保存终端选择，处理改名、换址及记录消失后的回退 |
+| `features/workspace/remote_files_view_model.dart` | 加载选中终端的共享清单，隔离快速切换和地址变化后的迟到响应 |
+| `core/sharing/shared_files_repository.dart` | 分配共享身份，去重和串行保存，保存成功后才更新内存 |
+| `core/models/source_file_snapshot.dart` | 实际字节内容版本、检查元数据与中文错误分类，独立于登记版本 |
+| `core/sharing/source_file_inspector.dart`、`shared_source_inspector.dart` | 分块只读检查、取消和共享登记有效性 |
+| `core/sharing/shared_sources_service.dart` | 应用级有界检查调度，检查结果保存后对外标为可用，关闭时取消并等写入完成 |
+| `core/ports/source_file_access.dart`、`platform/local_source_file_access.dart` | 隔离文件读取接口与桌面文件系统实现，保证句柄清理 |
+| `core/models/file_subscription.dart`、`core/subscriptions/` | 订阅资料与按来源 / 共享 ID 去重的仓库，持久化成功后广播快照 |
+| `features/workspace/subscriptions_view_model.dart` | 订阅与取消的保存状态、中文错误及仓库变化通知 |
+| `features/workspace/subscription_sources_view_model.dart` | 有界核对订阅来源，隔离换址与失联后的旧结果，不改写登记版本 |
+| `storage/` | JSON 持久化、旧清单升级及身份文件锁 |
+| `core/protocol/` | 终端资料与共享清单 DTO、HTTP 服务和有界请求客户端 |
+| `core/transfer/file_content_sender.dart` | 按登记 ID、版本和摘要发送，读取边界核对撤销，校验后正常结束响应 |
+| `core/transfer/file_download_service.dart`、`byte_range.dart` | 重读清单、校验前缀、顺序区段与整文件；协调暂停、恢复和提交 |
+| `core/transfer/download_checkpoint.dart`、`core/ports/download_checkpoints_store.dart`、`storage/download_checkpoints_json_store.dart` | 保存来源身份、内容版本、实际偏移及临时目录引用，隔离检查点模型与 JSON 格式 |
+| `core/ports/download_target.dart`、`platform/local_download_target.dart` | 临时写入和校验后提交，Windows 原子移动且拒绝覆盖已有目标 |
+| `features/workspace/downloads_view_model.dart`、`platform/download_location_picker.dart` | 会话内单任务、用户选定保存路径、实际字节进度、暂停 / 继续 / 取消 |
+| `platform/` | 文件选择、Windows 网卡查询和 DNS-SD 发现 / 发布适配 |
+| `features/workspace/widgets/` | 桌面和窄屏终端选择、共享文件行、远端清单及桌面拖放 |
+
+启动流程：`main → NetPouchApp → AppBootstrap → AppRuntime`。
+
+发现流程：`WindowsPeerDiscovery → PeerRegistry → PeerResolver → 已核验快照 → AppShell → 工作区`。
+
+浏览流程：`终端选择 → RemoteFilesViewModel → SharedCatalogClient → 对方 /v1/shares → RemoteSharedFilesPanel`。
+
+本机共享流程：`文件选择或拖放 → FileSelectionService → WorkspaceViewModel → SharedFilesRepository → SharedFilesStore`。HTTP 清单读取仓库最新的已提交状态，通过 DTO 过滤掉本机路径。
+
+订阅流程：`远端文件行 → SubscriptionsViewModel → SubscriptionsRepository → SubscriptionsJsonStore`。启动在身份锁下恢复，网络重试复用仓库，退出等待写入后释放锁。来源核对经 `SubscriptionSourcesViewModel → RemoteFilesViewModel → SharedCatalogClient` 进行，与持久订阅分开；来源失联不删除订阅。
+
+源文件检查流程：`AppRuntime → SharedSourcesService → SharedSourceInspector → 当前共享 ID 和登记令牌 → SourceFileInspector → LocalSourceFileAccess`。检查后在共享仓库的保存队列中核对登记并提交大小 / 摘要 / 登记版本；仅派生更新保留登记令牌，撤销及重新登记仍令旧结果失效。界面监听仓库与检查服务变化，HTTP 清单读取最近检查状态；保存失败不标为可用。
+
+内容版本采用字节数与 SHA-256，登记版本仍为不透明 UUID。共享存储 v3 增加摘要，兼容读取 v1 / v2；旧记录第一次建立基线且大小不变时保留登记版本，之后内容变化才换号。失效清单记录显式标为不可用，已有订阅不被删除或误判为停止共享。当前由启动、添加或手动刷新触发，尚无文件系统实时监听。
+
+下载流程：`订阅行主动点击 → DownloadsViewModel → 保存对话框 → FileDownloadService → 重读来源清单 → 内容接口 → DownloadTarget 临时文件 → 完整校验 → 提交`。提供方由 `AppRuntime → FileContentSender → 已登记 ID 对应的只读文件` 发送。完整响应两侧独立计算整文件摘要；Range 只发送指定区段，由接收方合并后计算完整摘要，失败不提交目标。
+
+`AppSession` 持有下载模型，网络重试复用、页面切换不取消。正式启动在同一应用数据目录接入 `download_checkpoints.json`；暂停、部分网络中断及正常退出保存已刷新偏移、来源摘要和前缀摘要。重启先验证规范化父目录、随机临时 ID、归属标记、文件类型与前缀，核验通过后截去未确认尾部；恢复为暂停状态，不自动请求来源。文件缺失或检查不通过保留错误记录，取消时不删除无法确认归属的文件。继续前重读清单并验证前缀，发送 `Range: bytes=偏移-`；完整 200 或错误区段不追加。完整断点直接重新校验提交。提交前先保存完整检查点，提交成功后撤销记录；删除记录失败时，下次启动核验目标大小和摘要后识别为已完成，绝不覆盖目标。检查点损坏不覆盖，启动显示重试；保存失败保留运行内断点并提示中文原因。
+
+当前最多 8 个暂停任务。正常退出保留未完成内容，取消才清理；完整下载历史仍未持久保存。首次内容请求前保存零偏移；接收中按新增 8 MiB 或收到数据时达到 2 秒间隔保存，先刷新内容再更新记录。`checkpoint_digest.dart` 以固定 64 KiB 分块增量计算链式摘要，快照最多哈希一个未满块，不重读旧前缀，最终提交仍校验完整 SHA-256。v2 检查点显式保存摘要算法，v1 缺少算法时按旧完整前缀 SHA-256 读取。检查点写入失败中止接收并保留运行内进度及旧持久记录；异常退出最多回到最近成功保存的偏移。不扫描删除未知临时目录。Windows 已有实际接收子进程强制终止恢复测试，移动端只验证布局，保存适配仍待平台章节。
+
+当前仍未实现自动源文件监听和完整在线超时策略。订阅不代表已下载，现有登记版本不是内容摘要，文件探测也不提供原子快照；实际传输现已独立核对大小与 SHA-256。真实双机发现和互访仍需联调，回环 HTTP 测试不能代替真实网络验证。
