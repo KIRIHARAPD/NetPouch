@@ -376,51 +376,54 @@ class _AppBootstrapState extends State<AppBootstrap> {
           return StreamBuilder<PeerRegistrySnapshot>(
             stream: session.runtime.peerChanges,
             initialData: session.runtime.peerSnapshot,
-            builder: (context, peerSnapshot) => AppShell(
-              verifiedPeers: peerSnapshot.requireData.peers,
-              sharedFilesRepository: session.sharedFiles,
-              subscriptionsRepository: session.subscriptions,
-              downloads: session.downloads,
-              sharedSources: session.runtime.sharedSources,
-              terminalRepository: session.terminal,
-              networkStatus: _networkStatus(session),
-              onRetryNetwork: _retryNetwork,
-              networkOptions: [
-                for (final option
-                    in session.networkPreparation.selection?.options ?? [])
-                  AppNetworkOption(
-                    adapterName: option.adapter.adapterName,
-                    name: option.adapter.friendlyName,
-                    addresses: option.candidates
-                        .map((candidate) => candidate.address.address)
-                        .toSet()
-                        .join('、'),
-                  ),
-              ],
-              selectedNetworkAdapterName:
-                  _selectedAdapterName ??
-                  session
-                      .networkPreparation
-                      .selectedInterface
-                      ?.adapter
-                      .adapterName,
-              onSelectNetwork: _selectNetwork,
-              addressOptions: _addressOptions(session.networkPreparation),
-              addressAdapterName: session
-                  .networkPreparation
-                  .selectedInterface
-                  ?.adapter
-                  .adapterName,
-              selectedAddress:
-                  _selectedAddress?.address ??
-                  (session.networkPreparation.bindAddress == null
-                      ? null
-                      : InternetAddress.fromRawAddress(
-                          session.networkPreparation.bindAddress!.rawAddress,
-                          type: session.networkPreparation.bindAddress!.type,
-                        ).address),
-              onSelectAddress: _selectAddress,
-            ),
+            builder: (context, peerSnapshot) {
+              session.downloads.updatePeers(peerSnapshot.requireData.peers);
+              return AppShell(
+                verifiedPeers: peerSnapshot.requireData.peers,
+                sharedFilesRepository: session.sharedFiles,
+                subscriptionsRepository: session.subscriptions,
+                downloads: session.downloads,
+                sharedSources: session.runtime.sharedSources,
+                terminalRepository: session.terminal,
+                networkStatus: _networkStatus(session),
+                onRetryNetwork: _retryNetwork,
+                networkOptions: [
+                  for (final option
+                      in session.networkPreparation.selection?.options ?? [])
+                    AppNetworkOption(
+                      adapterName: option.adapter.adapterName,
+                      name: option.adapter.friendlyName,
+                      addresses: option.candidates
+                          .map((candidate) => candidate.address.address)
+                          .toSet()
+                          .join('、'),
+                    ),
+                ],
+                selectedNetworkAdapterName:
+                    _selectedAdapterName ??
+                    session
+                        .networkPreparation
+                        .selectedInterface
+                        ?.adapter
+                        .adapterName,
+                onSelectNetwork: _selectNetwork,
+                addressOptions: _addressOptions(session.networkPreparation),
+                addressAdapterName: session
+                    .networkPreparation
+                    .selectedInterface
+                    ?.adapter
+                    .adapterName,
+                selectedAddress:
+                    _selectedAddress?.address ??
+                    (session.networkPreparation.bindAddress == null
+                        ? null
+                        : InternetAddress.fromRawAddress(
+                            session.networkPreparation.bindAddress!.rawAddress,
+                            type: session.networkPreparation.bindAddress!.type,
+                          ).address),
+                onSelectAddress: _selectAddress,
+              );
+            },
           );
         }
         return Scaffold(

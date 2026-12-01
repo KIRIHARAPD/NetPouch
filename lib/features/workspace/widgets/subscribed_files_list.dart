@@ -155,13 +155,16 @@ class SubscribedFilesList extends StatelessWidget {
             key: ValueKey(
               'download-${subscription.sourceTerminalId}-${subscription.file.shareId}',
             ),
-            onPressed: download?.phase == DownloadPhase.downloading
+            onPressed:
+                download?.phase == DownloadPhase.downloading ||
+                    download?.phase == DownloadPhase.retrying ||
+                    download?.phase == DownloadPhase.queued
                 ? () => downloads.pause(subscription)
                 : ready
-                ? downloads.busy
+                ? (download?.active ?? false)
                       ? null
                       : () => _save(context, subscription)
-                : downloads.busy ||
+                : (download?.active ?? false) ||
                       download?.phase == DownloadPhase.completed ||
                       source == null ||
                       sources.status(subscription) !=
@@ -169,7 +172,9 @@ class SubscribedFilesList extends StatelessWidget {
                 ? null
                 : () => _download(context, subscription, source),
             child: Text(
-              download?.phase == DownloadPhase.downloading
+              download?.phase == DownloadPhase.downloading ||
+                      download?.phase == DownloadPhase.retrying ||
+                      download?.phase == DownloadPhase.queued
                   ? '暂停'
                   : download?.phase == DownloadPhase.choosing
                   ? '选择中'
@@ -181,6 +186,8 @@ class SubscribedFilesList extends StatelessWidget {
                         : '重试保存'
                   : downloads.canResume(subscription)
                   ? '继续'
+                  : download?.phase == DownloadPhase.paused
+                  ? '继续'
                   : '下载',
             ),
           );
@@ -190,7 +197,7 @@ class SubscribedFilesList extends StatelessWidget {
             ),
             tooltip: '另存为',
             icon: const Icon(Icons.save_as_outlined, size: 16),
-            onPressed: downloads.busy
+            onPressed: (download?.active ?? false)
                 ? null
                 : () => _save(context, subscription, chooseLocation: true),
           );
@@ -242,7 +249,7 @@ class SubscribedFilesList extends StatelessWidget {
                             Expanded(child: status),
                             downloadAction,
                             if (downloads.canResume(subscription) ||
-                                download?.phase == DownloadPhase.downloading)
+                                (download?.active ?? false))
                               cancelDownload,
                             remove,
                           ],
@@ -269,7 +276,7 @@ class SubscribedFilesList extends StatelessWidget {
                               downloadAction,
                               if (ready) saveAs,
                               if (downloads.canResume(subscription) ||
-                                  download?.phase == DownloadPhase.downloading)
+                                  (download?.active ?? false))
                                 cancelDownload,
                               remove,
                             ],

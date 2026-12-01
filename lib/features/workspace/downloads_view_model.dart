@@ -7,10 +7,13 @@ import '../../core/models/file_subscription.dart';
 import '../../core/models/peer.dart';
 import '../../core/transfer/download_models.dart';
 import '../../core/transfer/file_download_service.dart';
+import '../../core/transfer/download_task_queue.dart';
 import '../../platform/download_location_picker.dart';
 import '../../platform/local_download_target.dart';
 
 enum DownloadPhase {
+  queued,
+  retrying,
   choosing,
   downloading,
   paused,
@@ -36,10 +39,14 @@ class DownloadState {
   final String? path;
   final String? error;
   bool get active =>
+      phase == DownloadPhase.queued ||
+      phase == DownloadPhase.retrying ||
       phase == DownloadPhase.choosing ||
       phase == DownloadPhase.downloading ||
       phase == DownloadPhase.saving;
   String get label => switch (phase) {
+    DownloadPhase.queued => '排队中',
+    DownloadPhase.retrying => '等待重试',
     DownloadPhase.choosing => '选择保存位置',
     DownloadPhase.downloading => '$received / $total B',
     DownloadPhase.paused => '已暂停 · $received / $total B',
@@ -51,24 +58,91 @@ class DownloadState {
   };
 }
 
-/// 应用会话持有单任务下载，页面切换不取消任务；退出主动关闭请求与临时文件。
+/// 应用会话持有串行下载队列，页面切换不取消；退出撤销等待并中断运行请求和退避。
 class DownloadsViewModel extends ChangeNotifier {
   DownloadsViewModel({
     FileDownloadService? service,
     DownloadLocationPicker? picker,
+    int maxWaiting = 8,
+    this.maxNetworkRetries = 2,
+    this.retryBaseDelay = const Duration(seconds: 1),
   }) : _service =
            service ??
            FileDownloadService(targets: LocalDownloadTargetFactory()),
-       _picker = picker ?? DownloadLocationPicker();
+       _picker = picker ?? DownloadLocationPicker(),
+       _queue = DownloadTaskQueue(maxWaiting: maxWaiting) {
+    if (maxNetworkRetries < 0 ||
+        maxNetworkRetries > 2 ||
+        retryBaseDelay < Duration.zero) {
+      throw ArgumentError('网络重试次数须为零至两次，间隔不能为负数');
+    }
+  }
   final FileDownloadService _service;
   final DownloadLocationPicker _picker;
+  final DownloadTaskQueue _queue;
+  final int maxNetworkRetries;
+  final Duration retryBaseDelay;
+  Map<String, Peer>? _peers;
   final _states = <(String, String), DownloadState>{};
   final _versions = <(String, String), String>{};
   (String, String)? _active;
   TransferCancellation? _cancellation;
   bool _disposed = false;
   Future<void>? _closing;
-  bool get busy => _active != null;
+  bool get busy => _queue.busy;
+  int get waitingCount => _queue.waitingCount;
+
+  /// 只更新可达资料，不自动启动暂停任务；排队开始及重试时重新按 ID 取地址。
+  void updatePeers(Iterable<Peer> peers) {
+    _peers = {for (final peer in peers) peer.terminalId: peer};
+  }
+
+  Peer _currentPeer(FileSubscription subscription, Peer fallback) {
+    final current = _peers == null
+        ? fallback
+        : _peers![subscription.sourceTerminalId];
+    if (current == null || !current.isOnline) {
+      throw const DownloadException('来源当前不可达，请重新发现后重试');
+    }
+    return current;
+  }
+
+  Future<void> _submit(
+    FileSubscription subscription,
+    Future<void> Function(DownloadState? previous) run,
+  ) {
+    if (_disposed || _queue.contains(subscription.key)) return Future.value();
+    final previous = state(subscription);
+    final ticket = _queue.submit(
+      subscription.key,
+      () => run(previous),
+      onRemoved: () {
+        if (previous == null) {
+          _states.remove(subscription.key);
+        } else {
+          _states[subscription.key] = previous;
+        }
+      },
+    );
+    if (ticket.admission == DownloadAdmission.waiting ||
+        ticket.admission == DownloadAdmission.full) {
+      _versions[subscription.key] = subscription.file.version;
+      _states[subscription.key] = DownloadState(
+        ticket.admission == DownloadAdmission.waiting
+            ? DownloadPhase.queued
+            : previous?.phase ?? DownloadPhase.failed,
+        received: previous?.received ?? 0,
+        total: subscription.file.sizeBytes,
+        path: previous?.path,
+        error: ticket.admission == DownloadAdmission.full
+            ? '等待任务已满，请稍后重试'
+            : null,
+      );
+      notifyListeners();
+    }
+    return ticket.done;
+  }
+
   DownloadState? state(FileSubscription subscription) {
     if (_versions[subscription.key] == subscription.file.version &&
         _states.containsKey(subscription.key)) {
@@ -127,9 +201,24 @@ class DownloadsViewModel extends ChangeNotifier {
     FileSubscription subscription, {
     bool chooseLocation = false,
   }) async {
-    if (_disposed || busy || !readyToSave(subscription)) return;
+    if (!readyToSave(subscription)) return;
+    return _submit(
+      subscription,
+      (previous) => _save(
+        subscription,
+        chooseLocation: chooseLocation,
+        previous: previous!,
+      ),
+    );
+  }
+
+  Future<void> _save(
+    FileSubscription subscription, {
+    required bool chooseLocation,
+    required DownloadState previous,
+  }) async {
+    if (_disposed) return;
     final key = subscription.key;
-    final previous = state(subscription)!;
     final token = TransferCancellation();
     _active = key;
     _cancellation = token;
@@ -214,10 +303,25 @@ class DownloadsViewModel extends ChangeNotifier {
   }
 
   void pause(FileSubscription subscription) {
+    if (_queue.remove(subscription.key)) {
+      final previous = state(subscription);
+      _versions[subscription.key] = subscription.file.version;
+      _states[subscription.key] = DownloadState(
+        readyToSave(subscription)
+            ? DownloadPhase.awaitingSave
+            : DownloadPhase.paused,
+        received: previous?.received ?? 0,
+        total: subscription.file.sizeBytes,
+        path: previous?.path,
+      );
+      notifyListeners();
+      return;
+    }
     if (subscription.key == _active) _cancellation?.pause();
   }
 
   Future<void> cancel(FileSubscription subscription) async {
+    _queue.remove(subscription.key);
     if (subscription.key == _active) {
       _cancellation?.cancel();
       return;
@@ -253,15 +357,28 @@ class DownloadsViewModel extends ChangeNotifier {
   }
 
   Future<void> download(FileSubscription subscription, Peer peer) async {
-    if (_disposed || busy) return;
+    return _submit(
+      subscription,
+      (previous) => _download(subscription, peer, previous),
+    );
+  }
+
+  Future<void> _download(
+    FileSubscription subscription,
+    Peer peer,
+    DownloadState? previous,
+  ) async {
+    if (_disposed) return;
     final key = subscription.key;
-    final previous = state(subscription);
     final partial = _service.paused(
       subscription.sourceTerminalId,
       subscription.file.shareId,
       subscription.file.version,
     );
     final cancellation = TransferCancellation();
+    String? selectedDestination =
+        partial?.destination ??
+        (previous?.phase == DownloadPhase.paused ? previous?.path : null);
     _active = key;
     _cancellation = cancellation;
     _versions[key] = subscription.file.version;
@@ -278,8 +395,10 @@ class DownloadsViewModel extends ChangeNotifier {
       if (peer.terminalId != subscription.sourceTerminalId) {
         throw const DownloadException('下载来源与订阅不匹配');
       }
+      _currentPeer(subscription, peer);
       final destination =
-          partial?.destination ?? await _picker.choose(subscription.file.name);
+          selectedDestination ?? await _picker.choose(subscription.file.name);
+      selectedDestination = destination;
       if (_disposed) return;
       if (destination == null) {
         if (previous == null) {
@@ -297,13 +416,12 @@ class DownloadsViewModel extends ChangeNotifier {
         total: subscription.file.sizeBytes,
       );
       notifyListeners();
-      final receipt = await _service.download(
+      final receipt = await _downloadWithRetries(
+        subscription,
         peer,
-        subscription.file,
-        destination: destination,
-        resume: partial != null,
-        cancellation: cancellation,
-        onProgress: (received, total) {
+        cancellation,
+        destination,
+        (received, total) {
           if (_disposed) return;
           _states[key] = DownloadState(
             DownloadPhase.downloading,
@@ -351,12 +469,14 @@ class DownloadsViewModel extends ChangeNotifier {
               ? checkpoint.readyToSave
                     ? DownloadPhase.awaitingSave
                     : DownloadPhase.paused
-              : cancellation.isCancelled && !cancellation.isPaused
+              : cancellation.isPaused
+              ? DownloadPhase.paused
+              : cancellation.isCancelled
               ? DownloadPhase.cancelled
               : DownloadPhase.failed,
           received: checkpoint?.received ?? 0,
           total: subscription.file.sizeBytes,
-          path: checkpoint?.destination,
+          path: checkpoint?.destination ?? selectedDestination,
           // 主动暂停已有进度行说明，无须再弹出一条异常消息。
           error:
               cancellation.isPaused &&
@@ -373,10 +493,81 @@ class DownloadsViewModel extends ChangeNotifier {
     }
   }
 
+  Future<DownloadReceipt> _downloadWithRetries(
+    FileSubscription subscription,
+    Peer fallback,
+    TransferCancellation token,
+    String destination,
+    void Function(int, int) onProgress,
+  ) async {
+    for (var attempt = 0; ; attempt++) {
+      token.check();
+      final peer = _currentPeer(subscription, fallback);
+      try {
+        return await _service.download(
+          peer,
+          subscription.file,
+          destination: destination,
+          resume: canResume(subscription),
+          cancellation: token,
+          onProgress: onProgress,
+        );
+      } catch (error) {
+        token.check();
+        final networkError =
+            error is SocketException ||
+            error is HttpException ||
+            error is TimeoutException;
+        final ios =
+            peer.platform == PeerPlatform.ios ||
+            peer.platform == PeerPlatform.ipados;
+        if (!networkError || ios || attempt >= maxNetworkRetries) rethrow;
+        final delay = retryBaseDelay * (1 << attempt);
+        final partial = _service.paused(
+          subscription.sourceTerminalId,
+          subscription.file.shareId,
+          subscription.file.version,
+        );
+        _states[subscription.key] = DownloadState(
+          DownloadPhase.retrying,
+          received: partial?.received ?? 0,
+          total: subscription.file.sizeBytes,
+          path: destination,
+          error:
+              '网络中断，将在 ${delay.inSeconds} 秒后重试（${attempt + 1}/$maxNetworkRetries）',
+        );
+        if (!_disposed) notifyListeners();
+        await _waitRetry(delay, token);
+      }
+    }
+  }
+
+  /// 退避计时可立即被暂停、取消或退出打断，不额外保留 HTTP 连接。
+  Future<void> _waitRetry(Duration delay, TransferCancellation token) async {
+    final ready = Completer<void>();
+    final timer = Timer(delay, ready.complete);
+    final unregister = token.listen(() {
+      if (!ready.isCompleted) ready.complete();
+    });
+    try {
+      await ready.future;
+      token.check();
+    } finally {
+      timer.cancel();
+      unregister();
+    }
+  }
+
   Future<void> close() {
     if (_closing != null) return _closing!;
     _disposed = true;
-    // 是否在退出时保留进度由下载服务决定，避免先发取消令牌误删持久任务。
+    _queue.close();
+    if (_service.checkpoints == null) {
+      _cancellation?.cancel();
+    } else {
+      _cancellation?.pause();
+    }
+    // 中断退避等待；持久服务使用暂停，避免退出时把可恢复内容当成取消删除。
     return _closing = () async {
       await _service.close();
       super.dispose();
