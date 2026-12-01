@@ -14,6 +14,8 @@ enum DownloadPhase {
   choosing,
   downloading,
   paused,
+  awaitingSave,
+  saving,
   completed,
   failed,
   cancelled,
@@ -34,11 +36,15 @@ class DownloadState {
   final String? path;
   final String? error;
   bool get active =>
-      phase == DownloadPhase.choosing || phase == DownloadPhase.downloading;
+      phase == DownloadPhase.choosing ||
+      phase == DownloadPhase.downloading ||
+      phase == DownloadPhase.saving;
   String get label => switch (phase) {
     DownloadPhase.choosing => '选择保存位置',
     DownloadPhase.downloading => '$received / $total B',
     DownloadPhase.paused => '已暂停 · $received / $total B',
+    DownloadPhase.awaitingSave => error == null ? '待保存' : '保存失败',
+    DownloadPhase.saving => '保存中',
     DownloadPhase.completed => '已下载',
     DownloadPhase.failed => '下载失败',
     DownloadPhase.cancelled => '已取消',
@@ -75,7 +81,7 @@ class DownloadsViewModel extends ChangeNotifier {
     );
     if (saved != null) {
       return DownloadState(
-        DownloadPhase.paused,
+        saved.readyToSave ? DownloadPhase.awaitingSave : DownloadPhase.paused,
         received: saved.received,
         total: saved.total,
         path: saved.destination,
@@ -106,6 +112,107 @@ class DownloadsViewModel extends ChangeNotifier {
       ) !=
       null;
 
+  bool readyToSave(FileSubscription subscription) =>
+      _service
+          .paused(
+            subscription.sourceTerminalId,
+            subscription.file.shareId,
+            subscription.file.version,
+          )
+          ?.readyToSave ??
+      false;
+
+  /// 保存重试直接使用本地内容；另存选择取消时恢复原状态，不丢弃待保存文件。
+  Future<void> save(
+    FileSubscription subscription, {
+    bool chooseLocation = false,
+  }) async {
+    if (_disposed || busy || !readyToSave(subscription)) return;
+    final key = subscription.key;
+    final previous = state(subscription)!;
+    final token = TransferCancellation();
+    _active = key;
+    _cancellation = token;
+    _versions[key] = subscription.file.version;
+    _states[key] = DownloadState(
+      chooseLocation ? DownloadPhase.choosing : DownloadPhase.saving,
+      received: previous.received,
+      total: previous.total,
+      path: previous.path,
+    );
+    notifyListeners();
+    try {
+      final destination = chooseLocation
+          ? await _picker.choose(subscription.file.name)
+          : null;
+      if (_disposed) return;
+      token.check();
+      if (chooseLocation && destination == null) {
+        _states[key] = previous;
+        return;
+      }
+      _states[key] = DownloadState(
+        DownloadPhase.saving,
+        received: previous.received,
+        total: previous.total,
+        path: previous.path,
+      );
+      notifyListeners();
+      final receipt = await _service.saveCompleted(
+        subscription.sourceTerminalId,
+        subscription.file.shareId,
+        subscription.file.version,
+        destination: destination,
+        cancellation: token,
+      );
+      if (!_disposed) {
+        _states[key] = DownloadState(
+          DownloadPhase.completed,
+          received: receipt.sizeBytes,
+          total: receipt.sizeBytes,
+          path: receipt.path,
+        );
+      }
+    } catch (error) {
+      if (token.isCancelled && !token.isPaused) {
+        try {
+          await _service.discard(
+            subscription.sourceTerminalId,
+            subscription.file.shareId,
+            subscription.file.version,
+          );
+        } catch (_) {
+          // 清理失败仍保留任务，供界面再次取消；不把它当作已经成功撤销。
+        }
+      }
+      final partial = _service.paused(
+        subscription.sourceTerminalId,
+        subscription.file.shareId,
+        subscription.file.version,
+      );
+      if (!_disposed) {
+        _states[key] = DownloadState(
+          partial == null
+              ? DownloadPhase.cancelled
+              : DownloadPhase.awaitingSave,
+          received: partial?.received ?? 0,
+          total: previous.total,
+          path: partial?.destination,
+          error: partial == null
+              ? null
+              : partial.recoveryError ??
+                    (error is DownloadException
+                        ? error.message
+                        : '无法保存文件，请重试或另存'),
+        );
+      }
+    } finally {
+      _active = null;
+      _cancellation = null;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
   void pause(FileSubscription subscription) {
     if (subscription.key == _active) _cancellation?.pause();
   }
@@ -115,6 +222,7 @@ class DownloadsViewModel extends ChangeNotifier {
       _cancellation?.cancel();
       return;
     }
+    _versions[subscription.key] = subscription.file.version;
     try {
       await _service.discard(
         subscription.sourceTerminalId,
@@ -131,7 +239,9 @@ class DownloadsViewModel extends ChangeNotifier {
       final old = state(subscription);
       if (!_disposed) {
         _states[subscription.key] = DownloadState(
-          DownloadPhase.paused,
+          readyToSave(subscription)
+              ? DownloadPhase.awaitingSave
+              : DownloadPhase.paused,
           received: old?.received ?? 0,
           total: old?.total ?? 0,
           path: old?.path,
@@ -238,7 +348,9 @@ class DownloadsViewModel extends ChangeNotifier {
                 : '无法完成下载，请检查网络和保存位置后重试');
         _states[key] = DownloadState(
           checkpoint != null
-              ? DownloadPhase.paused
+              ? checkpoint.readyToSave
+                    ? DownloadPhase.awaitingSave
+                    : DownloadPhase.paused
               : cancellation.isCancelled && !cancellation.isPaused
               ? DownloadPhase.cancelled
               : DownloadPhase.failed,

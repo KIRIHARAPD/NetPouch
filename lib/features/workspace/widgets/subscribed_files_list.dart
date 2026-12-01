@@ -34,10 +34,24 @@ class SubscribedFilesList extends StatelessWidget {
     final result = downloads.state(subscription);
     if (context.mounted &&
         (result?.phase == DownloadPhase.failed ||
+            result?.phase == DownloadPhase.awaitingSave ||
             result?.phase == DownloadPhase.paused) &&
         result?.error != null) {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(result!.error!)));
+    }
+  }
+
+  Future<void> _save(
+    BuildContext context,
+    FileSubscription subscription, {
+    bool chooseLocation = false,
+  }) async {
+    await downloads.save(subscription, chooseLocation: chooseLocation);
+    final error = downloads.state(subscription)?.error;
+    if (context.mounted && error != null) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(error)));
     }
   }
 
@@ -68,6 +82,7 @@ class SubscribedFilesList extends StatelessWidget {
           final source = sourcePeers[subscription.sourceTerminalId];
           final statusLabel = sources.status(subscription).label;
           final download = downloads.state(subscription);
+          final ready = downloads.readyToSave(subscription);
           final info = Row(
             children: [
               const Icon(Icons.insert_drive_file_outlined, size: 26),
@@ -142,6 +157,10 @@ class SubscribedFilesList extends StatelessWidget {
             ),
             onPressed: download?.phase == DownloadPhase.downloading
                 ? () => downloads.pause(subscription)
+                : ready
+                ? downloads.busy
+                      ? null
+                      : () => _save(context, subscription)
                 : downloads.busy ||
                       download?.phase == DownloadPhase.completed ||
                       source == null ||
@@ -154,10 +173,26 @@ class SubscribedFilesList extends StatelessWidget {
                   ? '暂停'
                   : download?.phase == DownloadPhase.choosing
                   ? '选择中'
+                  : download?.phase == DownloadPhase.saving
+                  ? '保存中'
+                  : ready
+                  ? download?.error == null
+                        ? '保存'
+                        : '重试保存'
                   : downloads.canResume(subscription)
                   ? '继续'
                   : '下载',
             ),
+          );
+          final saveAs = IconButton(
+            key: ValueKey(
+              'save-as-${subscription.sourceTerminalId}-${subscription.file.shareId}',
+            ),
+            tooltip: '另存为',
+            icon: const Icon(Icons.save_as_outlined, size: 16),
+            onPressed: downloads.busy
+                ? null
+                : () => _save(context, subscription, chooseLocation: true),
           );
           final cancelDownload = IconButton(
             key: ValueKey(
@@ -189,16 +224,29 @@ class SubscribedFilesList extends StatelessWidget {
                     children: [
                       info,
                       const SizedBox(height: 6),
-                      Row(
-                        children: [
-                          Expanded(child: status),
-                          downloadAction,
-                          if (downloads.canResume(subscription) ||
-                              download?.phase == DownloadPhase.downloading)
+                      if (ready) ...[
+                        status,
+                        Wrap(
+                          alignment: WrapAlignment.end,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            downloadAction,
+                            saveAs,
                             cancelDownload,
-                          remove,
-                        ],
-                      ),
+                            remove,
+                          ],
+                        ),
+                      ] else
+                        Row(
+                          children: [
+                            Expanded(child: status),
+                            downloadAction,
+                            if (downloads.canResume(subscription) ||
+                                download?.phase == DownloadPhase.downloading)
+                              cancelDownload,
+                            remove,
+                          ],
+                        ),
                     ],
                   )
                 : Row(
@@ -219,6 +267,7 @@ class SubscribedFilesList extends StatelessWidget {
                             crossAxisAlignment: CrossAxisAlignment.end,
                             children: [
                               downloadAction,
+                              if (ready) saveAs,
                               if (downloads.canResume(subscription) ||
                                   download?.phase == DownloadPhase.downloading)
                                 cancelDownload,

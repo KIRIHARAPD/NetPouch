@@ -34,7 +34,7 @@ class DownloadCheckpointsJsonStore implements DownloadCheckpointsStore {
     }
     final value = jsonDecode(utf8.decode(bytes));
     if (value is! Map<String, dynamic> ||
-        ![1, 2].contains(value['version']) ||
+        ![1, 2, 3].contains(value['version']) ||
         value['version'] is! int ||
         value['downloads'] is! List ||
         (value['downloads'] as List).length > 8) {
@@ -52,7 +52,7 @@ class DownloadCheckpointsJsonStore implements DownloadCheckpointsStore {
     _validate(checkpoints);
     final bytes = utf8.encode(
       jsonEncode({
-        'version': 2,
+        'version': 3,
         'downloads': checkpoints.map((r) => r.toJson()).toList(),
       }),
     );

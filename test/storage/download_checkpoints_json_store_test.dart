@@ -57,7 +57,7 @@ void main() {
     expect(record.prefixAlgorithm, 'sha256');
     expect(record.received, 1);
     await store.save([record]);
-    expect((jsonDecode(await store.file.readAsString()) as Map)['version'], 2);
+    expect((jsonDecode(await store.file.readAsString()) as Map)['version'], 3);
     expect((await store.load()).single.prefixSha256, old['prefixSha256']);
   });
 
@@ -65,13 +65,25 @@ void main() {
     final record = checkpoint().toJson();
     for (final document in [
       {
+        'version': 3,
+        'downloads': [
+          {...record, 'readyToSave': true},
+        ],
+      },
+      {
+        'version': 3,
+        'downloads': [
+          {...record, 'readyToSave': 'true'},
+        ],
+      },
+      {
         'version': 2,
         'downloads': [
           {...record, 'prefixAlgorithm': '未知算法'},
         ],
       },
       {
-        'version': 3,
+        'version': 4,
         'downloads': [record],
       },
       {

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -10,13 +11,82 @@ import 'package:netpouch/features/workspace/subscription_sources_view_model.dart
 import 'package:netpouch/features/workspace/widgets/subscribed_files_list.dart';
 import 'package:netpouch/core/protocol/shared_catalog.dart';
 
-import '../../app/app_bootstrap_test.dart' show finish;
+import '../../app/app_bootstrap_test.dart' show finish, RealHttpOverrides;
+import '../../core/transfer/save_completed_test.dart'
+    show SaveHarness, savedSubscription;
 import '../../core/subscriptions/subscriptions_repository_test.dart'
     show subscription;
 import 'terminal_selection_test.dart' show peer, peerId;
 import 'downloads_view_model_test.dart' show PickerStub, DownloadStub;
 
 void main() {
+  for (final width in [320.0, 1000.0]) {
+    testWidgets('宽度 $width 时来源离线仍可另存已校验内容，保存操作布局不溢出', (tester) async {
+      tester.view.physicalSize = Size(width, 700);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      late SaveHarness h;
+      await tester.runAsync(
+        () => HttpOverrides.runWithHttpOverrides(() async {
+          h = await SaveHarness.start();
+          await h.failSaving();
+          await h.server.close();
+        }, RealHttpOverrides()),
+      );
+      final saved = savedSubscription();
+      final repository = SubscriptionsRepository();
+      await repository.add(saved);
+      final subscriptions = SubscriptionsViewModel(repository: repository);
+      final sources = SubscriptionSourcesViewModel();
+      final path = '${h.directory.path}/界面另存.txt';
+      final downloads = DownloadsViewModel(
+        service: h.service,
+        picker: PickerStub()..selected = path,
+      );
+      final completed = Completer<void>();
+      downloads.addListener(() {
+        if (downloads.state(saved)?.phase == DownloadPhase.completed &&
+            !completed.isCompleted) {
+          completed.complete();
+        }
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: AppTheme.light,
+          builder: (context, child) => MediaQuery(
+            data: MediaQuery.of(context)
+                .copyWith(textScaler: TextScaler.linear(1.3)),
+            child: child!,
+          ),
+          home: Scaffold(
+            body: SubscribedFilesList(
+              model: subscriptions,
+              peers: const [],
+              compact: width < 600,
+              sources: sources,
+              downloads: downloads,
+            ),
+          ),
+        ),
+      );
+      expect(find.text('重试保存'), findsOneWidget);
+      expect(find.byTooltip('另存为'), findsOneWidget);
+      await tester.tap(find.byTooltip('另存为'));
+      await finish(tester, completed.future);
+      await tester.pumpAndSettle();
+      expect(find.text('已下载'), findsOneWidget);
+      expect(await tester.runAsync(() => File(path).readAsString()), 'abc');
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      sources.dispose();
+      subscriptions.dispose();
+      await finish(tester, downloads.close());
+      await finish(tester, repository.close());
+      await tester.runAsync(h.close);
+    });
+  }
+
   for (final width in [320.0, 1000.0]) {
     testWidgets('宽度 $width 时下载按钮展示真实进度，完成后保留保存位置', (tester) async {
       tester.view.physicalSize = Size(width, 700);

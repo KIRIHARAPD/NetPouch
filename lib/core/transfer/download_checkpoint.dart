@@ -15,8 +15,10 @@ class DownloadCheckpoint {
     required this.temporaryId,
     required this.parentPath,
     this.prefixAlgorithm = 'sha256',
+    this.readyToSave = false,
   }) {
-    if (!['sha256', CheckpointDigest.algorithm].contains(prefixAlgorithm) ||
+    if ((readyToSave && received != total) ||
+        !['sha256', CheckpointDigest.algorithm].contains(prefixAlgorithm) ||
         ![
           terminalId,
           shareId,
@@ -48,6 +50,9 @@ class DownloadCheckpoint {
   final String temporaryId;
   final String parentPath;
   final String prefixAlgorithm;
+
+  /// 仅在整文件及实际磁盘内容均已校验后置位，不能由“进度为 100%”推断。
+  final bool readyToSave;
   (String, String, String) get key => (terminalId, shareId, version);
 
   factory DownloadCheckpoint.fromJson(Object? value) {
@@ -64,6 +69,7 @@ class DownloadCheckpoint {
         ].every((key) => value[key] is String) ||
         value['received'] is! int ||
         value['total'] is! int ||
+        (value.containsKey('readyToSave') && value['readyToSave'] is! bool) ||
         (value.containsKey('prefixAlgorithm') &&
             value['prefixAlgorithm'] is! String)) {
       throw const FormatException('下载检查点格式无效');
@@ -80,6 +86,7 @@ class DownloadCheckpoint {
       temporaryId: value['temporaryId'] as String,
       parentPath: value['parentPath'] as String,
       prefixAlgorithm: value['prefixAlgorithm'] as String? ?? 'sha256',
+      readyToSave: value['readyToSave'] as bool? ?? false,
     );
   }
 
@@ -95,5 +102,6 @@ class DownloadCheckpoint {
     'temporaryId': temporaryId,
     'parentPath': parentPath,
     'prefixAlgorithm': prefixAlgorithm,
+    'readyToSave': readyToSave,
   };
 }
