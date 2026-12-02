@@ -20,25 +20,29 @@ class SharedFilesRepository {
   Stream<List<SharedFile>> get changes => _changes.stream;
 
   /// 在同一保存队列中再次核对登记，防止检查结果覆盖撤销或重新加入的记录。
-  Future<void> applyInspection(SourceFileSnapshot snapshot, Object token) =>
-      _enqueue(() async {
-        final id = snapshot.source.shareId;
-        final index = _files.indexWhere((file) => file.shareId == id);
-        if (id == null ||
-            index < 0 ||
-            !identical(_registrations[id], token) ||
-            !identical(_files[index], snapshot.source)) {
-          throw const SourceFileInspectionException(SourceFileIssue.notShared);
-        }
-        final previous = _files[index];
-        if (previous.contentSha256 == snapshot.contentVersion.sha256Hex &&
-            previous.sizeBytes == snapshot.contentVersion.sizeBytes) {
-          return;
-        }
-        final next = [..._files];
-        next[index] = previous.withContent(snapshot.contentVersion);
-        await _commit(next, preservedToken: (id, token));
-      });
+  Future<void> applyInspection(
+    SourceFileSnapshot snapshot,
+    Object token, {
+    bool Function()? isCurrent,
+  }) => _enqueue(() async {
+    final id = snapshot.source.shareId;
+    final index = _files.indexWhere((file) => file.shareId == id);
+    if ((isCurrent != null && !isCurrent()) ||
+        id == null ||
+        index < 0 ||
+        !identical(_registrations[id], token) ||
+        !identical(_files[index], snapshot.source)) {
+      throw const SourceFileInspectionException(SourceFileIssue.notShared);
+    }
+    final previous = _files[index];
+    if (previous.contentSha256 == snapshot.contentVersion.sha256Hex &&
+        previous.sizeBytes == snapshot.contentVersion.sizeBytes) {
+      return;
+    }
+    final next = [..._files];
+    next[index] = previous.withContent(snapshot.contentVersion);
+    await _commit(next, preservedToken: (id, token), canPublish: isCurrent);
+  });
 
   List<SharedFile> get files => List.unmodifiable(_files);
 
@@ -82,9 +86,14 @@ class SharedFilesRepository {
   Future<void> _commit(
     List<SharedFile> next, {
     (String, Object)? preservedToken,
+    bool Function()? canPublish,
   }) async {
     _validateIdentities(next);
     await _store?.save(List.unmodifiable(next));
+    // 文件事件可能在存储等待期间使检查失效；缓存写入不等于允许发布迟到结果。
+    if (canPublish != null && !canPublish()) {
+      throw const SourceFileInspectionException(SourceFileIssue.cancelled);
+    }
     _replaceFiles(next, preservedToken: preservedToken);
   }
 

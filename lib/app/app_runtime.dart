@@ -7,6 +7,7 @@ import '../core/models/peer.dart';
 import '../core/models/peer_address.dart';
 import '../core/models/peer_discovery_event.dart';
 import '../core/ports/peer_discovery.dart';
+import '../core/ports/source_file_watcher.dart';
 import '../core/ports/peer_service_publisher.dart';
 import '../core/protocol/local_http_server.dart';
 import '../core/protocol/terminal_metadata.dart';
@@ -17,6 +18,7 @@ import '../core/sharing/shared_source_inspector.dart';
 import '../core/sharing/source_file_inspector.dart';
 import '../core/transfer/file_content_sender.dart';
 import '../platform/local_source_file_access.dart';
+import '../platform/local_source_file_watcher.dart';
 import '../core/terminal/terminal_identity_repository.dart';
 
 /// 持有应用级服务，其生命周期不依赖当前显示的页面。
@@ -26,6 +28,7 @@ class AppRuntime {
     required PeerPlatform platform,
     SharedFilesRepository? sharedFilesRepository,
     SourceFileInspector? sourceInspector,
+    SourceFileWatcher? sourceWatcher,
     int port = 0,
     InternetAddress? bindAddress,
     this._publisher,
@@ -49,6 +52,7 @@ class AppRuntime {
                   sourceInspector ??
                   SourceFileInspector(access: LocalSourceFileAccess()),
             ),
+            watcher: sourceWatcher ?? LocalSourceFileWatcher(),
           );
     _server = LocalHttpServer(
       contentHandler: sharedFilesRepository == null
@@ -58,7 +62,8 @@ class AppRuntime {
               access: LocalSourceFileAccess(),
               terminalId: _terminalId,
               isAvailable: (id) =>
-                  _sharedSources!.statusOf(id) == SharedSourceStatus.ready,
+                  _sharedSources?.statusOf(id) == SharedSourceStatus.ready,
+              sourceRevision: (id) => _sharedSources?.readToken(id),
             )).handle,
       port: port,
       bindAddress: bindAddress,

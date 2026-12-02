@@ -26,12 +26,14 @@ class FileContentSender {
     required this.access,
     required this.terminalId,
     required this.isAvailable,
+    this.sourceRevision,
     this.idleTimeout = const Duration(seconds: 15),
   });
   final SharedFilesRepository repository;
   final SourceFileAccess access;
   final String terminalId;
   final bool Function(String) isAvailable;
+  final Object? Function(String)? sourceRevision;
   final Duration idleTimeout;
   final _active = <HttpResponse, Completer<void>>{};
   bool _closed = false;
@@ -80,6 +82,10 @@ class FileContentSender {
       return _reject(response, HttpStatus.preconditionFailed);
     }
     final source = file;
+    final readToken = sourceRevision?.call(parts[2]);
+    if (sourceRevision != null && readToken == null) {
+      return _reject(response, HttpStatus.serviceUnavailable);
+    }
     final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
     final range = rangeHeader == null
         ? null
@@ -97,6 +103,9 @@ class FileContentSender {
     var headersSent = false;
     bool current() =>
         !_closed &&
+        isAvailable(source.shareId!) &&
+        (sourceRevision == null ||
+            identical(readToken, sourceRevision!(source.shareId!))) &&
         identical(token, repository.registrationToken(source.shareId!)) &&
         repository.fileFor(source.shareId!)?.version == source.version &&
         repository.fileFor(source.shareId!)?.contentSha256 ==

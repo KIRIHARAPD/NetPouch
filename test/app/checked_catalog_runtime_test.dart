@@ -9,6 +9,8 @@ import 'package:netpouch/core/protocol/shared_catalog_client.dart';
 import 'package:netpouch/core/sharing/shared_files_repository.dart';
 import 'package:netpouch/core/terminal/terminal_identity_repository.dart';
 
+import '../support/source_file_watcher_fake.dart';
+
 const terminalId = '919108f7-52d1-4320-9bac-f847db4148a8';
 
 void main() {
@@ -33,6 +35,7 @@ void main() {
       terminalRepository: identity,
       platform: PeerPlatform.windows,
       sharedFilesRepository: repository,
+      sourceWatcher: ManualSourceFileWatcher(),
     );
     try {
       final address = await runtime.start();

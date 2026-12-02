@@ -44,6 +44,7 @@ void main() {
   late AccessStub access;
   late FileContentSender sender;
   late LocalHttpServer server;
+  late Object sourceGeneration;
   setUp(() async {
     repository = SharedFilesRepository();
     await repository.addAll([
@@ -58,11 +59,13 @@ void main() {
       ),
     ]);
     access = AccessStub();
+    sourceGeneration = Object();
     sender = FileContentSender(
       repository: repository,
       access: access,
       terminalId: terminalId,
       isAvailable: (_) => true,
+      sourceRevision: (_) => sourceGeneration,
     );
     server = LocalHttpServer(
       metadataProvider: metadata,
@@ -153,6 +156,35 @@ void main() {
       expect(access.readers.map((reader) => reader.closes), [1, 1, 1]);
     } finally {
       client.close(force: true);
+    }
+  });
+
+  test('同版本再次检查后读取代次不同，旧传输必须中断且不能提交', () async {
+    access.onRead = () async {
+      sourceGeneration = Object();
+    };
+    final targets = MemoryTargetFactory();
+    final service = FileDownloadService(targets: targets);
+    try {
+      await expectLater(
+        service.download(
+          provider(server.address!),
+          advertised(),
+          destination: '用户目标',
+        ),
+        throwsA(
+          anyOf(
+            isA<HttpException>(),
+            isA<SocketException>(),
+            isA<DownloadException>(),
+          ),
+        ),
+      );
+      expect(targets.targets.single.committed, false);
+      expect(targets.targets.single.aborted, true);
+      expect(access.readers.single.closes, 1);
+    } finally {
+      await service.close();
     }
   });
 
