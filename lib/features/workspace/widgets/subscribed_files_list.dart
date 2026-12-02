@@ -35,7 +35,8 @@ class SubscribedFilesList extends StatelessWidget {
     if (context.mounted &&
         (result?.phase == DownloadPhase.failed ||
             result?.phase == DownloadPhase.awaitingSave ||
-            result?.phase == DownloadPhase.paused) &&
+            result?.phase == DownloadPhase.paused ||
+            result?.phase == DownloadPhase.completed) &&
         result?.error != null) {
       ScaffoldMessenger.of(context)
           .showSnackBar(SnackBar(content: Text(result!.error!)));
@@ -83,6 +84,7 @@ class SubscribedFilesList extends StatelessWidget {
           final statusLabel = sources.status(subscription).label;
           final download = downloads.state(subscription);
           final ready = downloads.readyToSave(subscription);
+          final copyStatus = downloads.localCopyStatus(subscription);
           final info = Row(
             children: [
               const Icon(Icons.insert_drive_file_outlined, size: 26),
@@ -137,6 +139,19 @@ class SubscribedFilesList extends StatelessWidget {
                   statusLabel,
                   style: TextStyle(fontSize: 11, color: AppColors.muted),
                 ),
+              if (copyStatus != null) ...[
+                Text(
+                  copyStatus.label,
+                  style: const TextStyle(fontSize: 11, color: AppColors.muted),
+                ),
+                IconButton(
+                  tooltip: '检查本地文件',
+                  icon: const Icon(Icons.fact_check_outlined, size: 18),
+                  onPressed: downloads.canCheckLocalCopy(subscription)
+                      ? () => downloads.checkLocalCopy(subscription)
+                      : null,
+                ),
+              ],
             ],
           );
           final remove = TextButton(

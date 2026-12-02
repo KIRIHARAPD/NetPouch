@@ -23,6 +23,9 @@
 | `core/transfer/file_content_sender.dart` | 按登记 ID、版本和摘要发送，读取边界核对撤销，校验后正常结束响应 |
 | `core/ports/source_file_watcher.dart`、`platform/local_source_file_watcher.dart` | 已登记源文件的父目录监听、元数据扫描与关闭清理，只向核心返回共享 ID |
 | `core/transfer/file_download_service.dart`、`byte_range.dart` | 重读清单、校验前缀、顺序区段与整文件；协调暂停、恢复和提交 |
+| `core/models/local_copy.dart`、`core/transfer/local_copies_repository.dart` | 保存接收时的路径、来源版本、大小与摘要，同版本多路径各有基线 |
+| `core/ports/local_copies_store.dart`、`storage/local_copies_json_store.dart` | 本地副本基线的持久化接口和有界 JSON 读写 |
+| `core/transfer/local_copy_inspector.dart` | 只读重算整文件摘要，区分内容一致、修改、删除、无法检查和检查期间变化 |
 | `core/transfer/download_task_queue.dart` | 单运行槽、最多 8 项等待、身份去重、公平调度与等待项撤销 |
 | `core/transfer/download_storage_error.dart` | 磁盘、权限、占用等错误类型及发生阶段，中文提示与诊断码分开 |
 | `core/ports/download_disk_space.dart`、`platform/windows_download_disk_space.dart` | 查询当前用户可用空间，为首次接收、续传及另存检查容量 |
@@ -63,4 +66,8 @@
 
 源文件变化流程：`LocalSourceFileWatcher → 共享 ID 集合 → SharedSourcesService 立即失效旧检查 → 250 毫秒事件合并 → 重新读取内容 → 仓库保存并核对代次 → 公开新版本`。监听父目录而不是仅监听文件句柄，可识别编辑器替换；最多 64 个目录监听，撤销中的句柄也计入上限，其他路径由每 2 秒串行元数据扫描兜底。扫描不重复计算内容摘要，不保证发现同大小且时间戳也未变化的所有漏失事件。
 
-同一共享检查串行、全局最多两个；新事件使正在读取或排队的旧检查失效，手动刷新等待最新一轮完成。仓库在保存前后都核对检查代次，已进入存储写入的候选缓存可能完成，但不会发布到内存或可用清单；重启仍重新校验。`readToken` 标识当前读取授权，发送端除登记版本和摘要外还核对此代次；文件重新通过检查也不能恢复旧连接。退出立即取消检查，随后关闭监听、元数据轮询和已开始的存储操作。订阅端通过刷新或下载前重读清单发现更新，不改写旧订阅，也不自动拼接新版本；完整更新交互和本地副本冲突检测在后续章节。
+同一共享检查串行、全局最多两个；新事件使正在读取或排队的旧检查失效，手动刷新等待最新一轮完成。仓库在保存前后都核对检查代次，已进入存储写入的候选缓存可能完成，但不会发布到内存或可用清单；重启仍重新校验。`readToken` 标识当前读取授权，发送端除登记版本和摘要外还核对此代次；文件重新通过检查也不能恢复旧连接。退出立即取消检查，随后关闭监听、元数据轮询和已开始的存储操作。订阅端通过刷新或下载前重读清单发现更新，不改写旧订阅，也不自动拼接新版本；完整更新交互在后续章节。
+
+本地副本流程：`提交成功 → FileDownloadService._finish → LocalCopiesRepository.record → LocalCopiesJsonStore → 撤销完整断点`。基线失败不改变实际保存成功的事实，保留完整检查点，下次启动核验已提交文件后补记基线再清理。独立基线保留同一版本的多个另存路径，最近路径用于订阅行展示；不是完整传输历史。串行写盘成功才发布，损坏、未知版本、重复记录和超限文件拒绝恢复，不根据当前磁盘内容反向建立原始摘要。
+
+本地检查流程：`订阅行检查按钮 → DownloadsViewModel → LocalCopyInspector → SourceFileInspector → LocalSourceFileAccess`。最多同时检查两个本地文件，固定块只读计算整文件 SHA-256；同长度、同修改时间的修改也可识别。检查结果不写回基线，重启先显示未检查；另存后的旧基线结果不能成为新路径的结论。退出协作取消，等已开始的读取释放句柄；取消不是内容一致。结果只描述本次检查，不是原子快照，7.3 覆盖前必须再次确认目标状态。没有可信基线的旧下载不自动补建。

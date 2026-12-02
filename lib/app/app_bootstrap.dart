@@ -14,6 +14,8 @@ import '../core/subscriptions/subscriptions_repository.dart';
 import '../storage/subscriptions_json_store.dart';
 import '../storage/download_checkpoints_json_store.dart';
 import '../core/transfer/file_download_service.dart';
+import '../core/transfer/local_copies_repository.dart';
+import '../storage/local_copies_json_store.dart';
 import '../platform/local_download_target.dart';
 import '../features/workspace/downloads_view_model.dart';
 import '../platform/windows_peer_service_publisher.dart';
@@ -101,8 +103,15 @@ class _AppBootstrapState extends State<AppBootstrap> {
         ),
       );
       await subscriptions.restore();
+      final localCopies = LocalCopiesRepository(
+        LocalCopiesJsonStore(
+          File('${store.file.parent.path}/local_copies.json'),
+        ),
+      );
+      await localCopies.restore();
       final downloadService = FileDownloadService(
         targets: LocalDownloadTargetFactory(),
+        localCopies: localCopies,
         checkpoints: DownloadCheckpointsJsonStore(
           File('${store.file.parent.path}/download_checkpoints.json'),
         ),

@@ -11,6 +11,11 @@ import '../../core/transfer/download_task_queue.dart';
 import '../../core/transfer/download_storage_error.dart';
 import '../../platform/download_location_picker.dart';
 import '../../platform/local_download_target.dart';
+import '../../platform/local_source_file_access.dart';
+import '../../core/models/local_copy.dart';
+import '../../core/models/source_file_snapshot.dart';
+import '../../core/sharing/source_file_inspector.dart';
+import '../../core/transfer/local_copy_inspector.dart';
 
 enum DownloadPhase {
   queued,
@@ -64,6 +69,7 @@ class DownloadsViewModel extends ChangeNotifier {
   DownloadsViewModel({
     FileDownloadService? service,
     DownloadLocationPicker? picker,
+    LocalCopyInspector? copyInspector,
     int maxWaiting = 8,
     this.maxNetworkRetries = 2,
     this.retryBaseDelay = const Duration(seconds: 1),
@@ -71,6 +77,11 @@ class DownloadsViewModel extends ChangeNotifier {
            service ??
            FileDownloadService(targets: LocalDownloadTargetFactory()),
        _picker = picker ?? DownloadLocationPicker(),
+       _copyInspector =
+           copyInspector ??
+           LocalCopyInspector(
+             SourceFileInspector(access: LocalSourceFileAccess()),
+           ),
        _queue = DownloadTaskQueue(maxWaiting: maxWaiting) {
     if (maxNetworkRetries < 0 ||
         maxNetworkRetries > 2 ||
@@ -81,6 +92,10 @@ class DownloadsViewModel extends ChangeNotifier {
   final FileDownloadService _service;
   final DownloadLocationPicker _picker;
   final DownloadTaskQueue _queue;
+  final LocalCopyInspector _copyInspector;
+  final _copyStates = <LocalCopy, LocalCopyStatus>{};
+  final _copyTokens = <LocalCopy, SourceInspectionCancellation>{};
+  final _copyChecks = <LocalCopy, Future<void>>{};
   final int maxNetworkRetries;
   final Duration retryBaseDelay;
   Map<String, Peer>? _peers;
@@ -92,6 +107,65 @@ class DownloadsViewModel extends ChangeNotifier {
   Future<void>? _closing;
   bool get busy => _queue.busy;
   int get waitingCount => _queue.waitingCount;
+
+  LocalCopy? _localCopy(FileSubscription subscription) {
+    final copy = _service.localCopies?.latest(
+      subscription.sourceTerminalId,
+      subscription.file.shareId,
+      subscription.file.version,
+    );
+    final download = state(subscription);
+    // 新路径基线保存失败时，不能借用同版本旧路径的摘要检查新副本。
+    if (copy != null &&
+        download?.phase == DownloadPhase.completed &&
+        File(download!.path!).absolute.path != copy.path) {
+      return null;
+    }
+    return copy;
+  }
+
+  LocalCopyStatus? localCopyStatus(FileSubscription subscription) {
+    final copy = _localCopy(subscription);
+    return copy == null ? null : _copyStates[copy] ?? LocalCopyStatus.unchecked;
+  }
+
+  bool canCheckLocalCopy(FileSubscription subscription) =>
+      !_disposed &&
+      _localCopy(subscription) != null &&
+      !(state(subscription)?.active ?? false) &&
+      _copyChecks.length < 2 &&
+      !_copyChecks.containsKey(_localCopy(subscription));
+
+  /// 用户主动检查；最多同时读取两个文件，退出时取消并等待读取句柄释放。
+  /// 只接受同一基线的结果，另存或重新接收后的旧检查不能变成新副本的结论。
+  Future<void> checkLocalCopy(FileSubscription subscription) {
+    final copy = _localCopy(subscription);
+    if (copy == null || !canCheckLocalCopy(subscription)) return Future.value();
+    final token = SourceInspectionCancellation();
+    _copyTokens[copy] = token;
+    _copyStates[copy] = LocalCopyStatus.checking;
+    final operation = () async {
+      try {
+        final result = await _copyInspector.check(copy, token);
+        if (!_disposed &&
+            !token.isCancelled &&
+            identical(copy, _localCopy(subscription))) {
+          _copyStates[copy] = result;
+        }
+      } catch (_) {
+        if (!_disposed && !token.isCancelled) {
+          _copyStates[copy] = LocalCopyStatus.unavailable;
+        }
+      } finally {
+        _copyTokens.remove(copy);
+        _copyChecks.remove(copy);
+        if (!_disposed) notifyListeners();
+      }
+    }();
+    _copyChecks[copy] = operation;
+    notifyListeners();
+    return operation;
+  }
 
   /// 只更新可达资料，不自动启动暂停任务；排队开始及重试时重新按 ID 取地址。
   void updatePeers(Iterable<Peer> peers) {
@@ -174,6 +248,7 @@ class DownloadsViewModel extends ChangeNotifier {
         received: receipt.sizeBytes,
         total: receipt.sizeBytes,
         path: receipt.path,
+        error: _service.persistenceWarning,
       );
     }
     return null;
@@ -261,6 +336,7 @@ class DownloadsViewModel extends ChangeNotifier {
           received: receipt.sizeBytes,
           total: receipt.sizeBytes,
           path: receipt.path,
+          error: _service.persistenceWarning,
         );
       }
     } catch (error) {
@@ -441,6 +517,7 @@ class DownloadsViewModel extends ChangeNotifier {
           received: receipt.sizeBytes,
           total: receipt.sizeBytes,
           path: receipt.path,
+          error: _service.persistenceWarning,
         );
       }
     } catch (error) {
@@ -568,6 +645,9 @@ class DownloadsViewModel extends ChangeNotifier {
   Future<void> close() {
     if (_closing != null) return _closing!;
     _disposed = true;
+    for (final token in _copyTokens.values) {
+      token.cancel();
+    }
     _queue.close();
     if (_service.checkpoints == null) {
       _cancellation?.cancel();
@@ -577,6 +657,7 @@ class DownloadsViewModel extends ChangeNotifier {
     // 中断退避等待；持久服务使用暂停，避免退出时把可恢复内容当成取消删除。
     return _closing = () async {
       await _service.close();
+      await Future.wait(_copyChecks.values.toList());
       super.dispose();
     }();
   }

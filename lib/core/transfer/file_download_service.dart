@@ -15,6 +15,7 @@ import 'download_checkpoint.dart';
 import 'checkpoint_digest.dart';
 import 'download_storage_error.dart';
 import '../ports/download_disk_space.dart';
+import 'local_copies_repository.dart';
 
 class _DownloadDigest implements Sink<Digest> {
   Digest? value;
@@ -54,6 +55,7 @@ class FileDownloadService {
   FileDownloadService({
     required this.targets,
     this.checkpoints,
+    this.localCopies,
     SharedCatalogClient? catalogClient,
     this.idleTimeout = const Duration(seconds: 15),
     this.checkpointBytes = 8 * 1024 * 1024,
@@ -65,6 +67,7 @@ class FileDownloadService {
   }
   final DownloadTargetFactory targets;
   final DownloadCheckpointsStore? checkpoints;
+  final LocalCopiesRepository? localCopies;
   final SharedCatalogClient _catalogClient;
   final Duration idleTimeout;
   final int checkpointBytes;
@@ -160,7 +163,32 @@ class FileDownloadService {
     String terminalId,
     String shareId,
     String version,
-  ) => _completed[(terminalId, shareId, version)];
+  ) =>
+      _completed[(terminalId, shareId, version)] ??
+      localCopies?.latest(terminalId, shareId, version)?.receipt;
+
+  /// 文件提交成功后先保存基线再删除完整断点；失败仍报告保存成功，保留断点供重启补记。
+  Future<DownloadReceipt> _finish(
+    (String, String, String) key,
+    DownloadReceipt receipt,
+  ) async {
+    _completed[key] = receipt;
+    persistenceWarning = null;
+    try {
+      await localCopies?.record(key, receipt);
+    } catch (_) {
+      persistenceWarning = '文件已保存，但本地校验基线保存失败，请重启后重试';
+      return receipt;
+    }
+    if (checkpoints != null && _records.containsKey(key)) {
+      try {
+        await _changeRecords((records) => records.remove(key));
+      } catch (_) {
+        persistenceWarning = '文件已保存，但旧下载记录清理失败';
+      }
+    }
+    return receipt;
+  }
 
   /// 串行保存完整快照；保存失败不发布新记录，后续操作仍可重试。
   Future<void> _changeRecords(
@@ -199,10 +227,13 @@ class FileDownloadService {
           record,
         );
         if (target == null) {
-          _completed[record.key] = DownloadReceipt(
-            path: record.destination,
-            sizeBytes: record.total,
-            sha256Hex: record.sha256Hex,
+          await _finish(
+            record.key,
+            DownloadReceipt(
+              path: record.destination,
+              sizeBytes: record.total,
+              sha256Hex: record.sha256Hex,
+            ),
           );
           continue;
         }
@@ -223,17 +254,6 @@ class FileDownloadService {
       )..recoveryError = error;
     }
     _restored = true;
-    // 目标已提交时即使删除旧检查点失败，也不能把成功文件重新作为下载内容追加。
-    if (_completed.isNotEmpty) {
-      try {
-        await _changeRecords(
-          (records) =>
-              records.removeWhere((key, _) => _completed.containsKey(key)),
-        );
-      } catch (_) {
-        persistenceWarning = '文件已保存，但旧下载记录清理失败';
-      }
-    }
   }
 
   Future<void> _persistPaused(
@@ -437,12 +457,14 @@ class FileDownloadService {
             record,
           );
           if (target == null) {
-            await _changeRecords((records) => records.remove(key));
             _paused.remove(key);
-            return DownloadReceipt(
-              path: destination,
-              sizeBytes: current.sizeBytes,
-              sha256Hex: current.contentSha256!,
+            return await _finish(
+              key,
+              DownloadReceipt(
+                path: destination,
+                sizeBytes: current.sizeBytes,
+                sha256Hex: current.contentSha256!,
+              ),
             );
           }
         }
@@ -594,17 +616,13 @@ class FileDownloadService {
       }
       await target.commit(checkCancelled: token.check);
       committed = true;
-      if (checkpoints != null && _records.containsKey(key)) {
-        try {
-          await _changeRecords((records) => records.remove(key));
-        } catch (_) {
-          persistenceWarning = '文件已保存，但旧下载记录清理失败';
-        }
-      }
-      return DownloadReceipt(
-        path: destination,
-        sizeBytes: received,
-        sha256Hex: current.contentSha256!,
+      return await _finish(
+        key,
+        DownloadReceipt(
+          path: destination,
+          sizeBytes: received,
+          sha256Hex: current.contentSha256!,
+        ),
       );
     } catch (error) {
       failure = error;
@@ -747,15 +765,13 @@ class FileDownloadService {
         );
         if (target == null) {
           _paused.remove(key);
-          try {
-            await _changeRecords((records) => records.remove(key));
-          } catch (_) {
-            persistenceWarning = '文件已保存，但旧下载记录清理失败';
-          }
-          return DownloadReceipt(
-            path: partial.destination,
-            sizeBytes: partial.total,
-            sha256Hex: partial.sha256Hex,
+          return await _finish(
+            key,
+            DownloadReceipt(
+              path: partial.destination,
+              sizeBytes: partial.total,
+              sha256Hex: partial.sha256Hex,
+            ),
           );
         }
         partial = PausedDownload._(
@@ -829,17 +845,13 @@ class FileDownloadService {
       await _persistPaused(key, partial);
       await target.commit(checkCancelled: token.check);
       _paused.remove(key);
-      if (checkpoints != null) {
-        try {
-          await _changeRecords((records) => records.remove(key));
-        } catch (_) {
-          persistenceWarning = '文件已保存，但旧下载记录清理失败';
-        }
-      }
-      return DownloadReceipt(
-        path: partial.destination,
-        sizeBytes: partial.total,
-        sha256Hex: partial.sha256Hex,
+      return await _finish(
+        key,
+        DownloadReceipt(
+          path: partial.destination,
+          sizeBytes: partial.total,
+          sha256Hex: partial.sha256Hex,
+        ),
       );
     } catch (error) {
       await pending?.abort();
