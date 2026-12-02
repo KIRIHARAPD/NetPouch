@@ -167,6 +167,36 @@ class FileDownloadService {
       _completed[(terminalId, shareId, version)] ??
       localCopies?.latest(terminalId, shareId, version)?.receipt;
 
+  /// 覆盖服务已核验新版迁至原路径后，把完整恢复记录收束到最终位置。
+  /// 只撤销检查点、不删除任何路径，避免重启仍把已移走的接收副本显示为保存失败。
+  Future<void> acceptReplacementReceipt(
+    (String, String, String) key,
+    DownloadReceipt receipt,
+  ) async {
+    if (_done != null) throw const DownloadException('已有接收任务正在进行');
+    final checkpoint = _records[key];
+    final known =
+        _completed[key] ?? localCopies?.latest(key.$1, key.$2, key.$3)?.receipt;
+    if (known == null ||
+        known.sizeBytes != receipt.sizeBytes ||
+        known.sha256Hex != receipt.sha256Hex ||
+        (checkpoint != null &&
+            (!checkpoint.readyToSave ||
+                checkpoint.total != receipt.sizeBytes ||
+                checkpoint.sha256Hex != receipt.sha256Hex))) {
+      throw const DownloadException('覆盖结果与已校验接收记录不符，请保留文件并重新检查');
+    }
+    if (checkpoint != null) {
+      try {
+        await _changeRecords((records) => records.remove(key));
+      } catch (_) {
+        throw const DownloadException('新版已覆盖，但接收恢复记录清理失败，可重试完成更新');
+      }
+    }
+    _paused.remove(key);
+    _completed[key] = receipt;
+  }
+
   /// 文件提交成功后先保存基线再删除完整断点；失败仍报告保存成功，保留断点供重启补记。
   Future<DownloadReceipt> _finish(
     (String, String, String) key,
@@ -291,7 +321,13 @@ class FileDownloadService {
   ) async {
     final key = (terminalId, shareId, version);
     final previous = _paused[key];
-    if (previous == null) return;
+    if (previous == null) {
+      // 已提交但基线或清理失败时仍可能有完整检查点。取消只撤销此记录，不删除最终文件。
+      if (_completed.containsKey(key) && _records.containsKey(key)) {
+        await _changeRecords((records) => records.remove(key));
+      }
+      return;
+    }
     // 先撤销恢复记录，再清理确认归属的文件；损坏或失联的路径不参与删除。
     if (checkpoints != null) {
       await _changeRecords((records) => records.remove(key));

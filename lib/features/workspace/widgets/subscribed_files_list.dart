@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../../app/app_theme.dart';
@@ -7,6 +9,7 @@ import '../subscriptions_view_model.dart';
 import '../subscription_sources_view_model.dart';
 import 'shared_file_tile.dart';
 import '../downloads_view_model.dart';
+import 'subscription_update_dialog.dart';
 
 /// 订阅列表与发现结果分开保存，只用当前已核验记录补充来源显示信息。
 /// 来源缺席不等于取消订阅，登记版本也不表示已经保存了本地文件。
@@ -24,6 +27,30 @@ class SubscribedFilesList extends StatelessWidget {
   final bool compact;
   final SubscriptionSourcesViewModel sources;
   final DownloadsViewModel downloads;
+
+  Future<void> _showUpdate(
+    BuildContext context,
+    FileSubscription subscription,
+  ) async {
+    if (sources.latestUpdate(subscription) == null &&
+        !downloads.hasPendingUpdate(subscription)) {
+      return;
+    }
+    // 每次打开重新确认来源及本地内容；读取不阻塞弹窗，也不触发下载或改写订阅。
+    unawaited(sources.refresh());
+    unawaited(downloads.checkLocalCopy(subscription));
+    await showDialog<void>(
+      context: context,
+      builder: (_) => SubscriptionUpdateDialog(
+        subscription: subscription,
+        sources: sources,
+        downloads: downloads,
+        peer: peers
+            .where((p) => p.terminalId == subscription.sourceTerminalId)
+            .firstOrNull,
+      ),
+    );
+  }
 
   Future<void> _download(
     BuildContext context,
@@ -81,7 +108,12 @@ class SubscribedFilesList extends StatelessWidget {
         itemBuilder: (context, index) {
           final subscription = model.subscriptions[index];
           final source = sourcePeers[subscription.sourceTerminalId];
-          final statusLabel = sources.status(subscription).label;
+          final statusLabel = sources.isUpdateDeferred(subscription)
+              ? '已暂缓更新'
+              : sources.status(subscription).label;
+          final pendingUpdate = downloads.hasPendingUpdate(subscription);
+          final hasUpdate =
+              sources.latestUpdate(subscription) != null || pendingUpdate;
           final download = downloads.state(subscription);
           final ready = downloads.readyToSave(subscription);
           final copyStatus = downloads.localCopyStatus(subscription);
@@ -125,6 +157,13 @@ class SubscribedFilesList extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (downloads.updateState(subscription) case final update?)
+                Text(
+                  '新版 · ${update.label}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11, color: AppColors.muted),
+                ),
               Tooltip(
                 message: download?.error ?? download?.path ?? '未下载',
                 child: Text(
@@ -160,20 +199,31 @@ class SubscribedFilesList extends StatelessWidget {
             ),
             onPressed:
                 model.saving ||
+                    pendingUpdate ||
                     (download?.active ?? false) ||
                     downloads.canResume(subscription)
                 ? null
                 : () => _remove(context, subscription),
             child: const Text('取消订阅'),
           );
+          final updateAction = TextButton(
+            key: ValueKey(
+              'update-${subscription.sourceTerminalId}-${subscription.file.shareId}',
+            ),
+            onPressed: (download?.active ?? false) || model.saving
+                ? null
+                : () => _showUpdate(context, subscription),
+            child: const Text('查看更新'),
+          );
           final downloadAction = TextButton(
             key: ValueKey(
               'download-${subscription.sourceTerminalId}-${subscription.file.shareId}',
             ),
-            onPressed:
-                download?.phase == DownloadPhase.downloading ||
-                    download?.phase == DownloadPhase.retrying ||
-                    download?.phase == DownloadPhase.queued
+            onPressed: pendingUpdate
+                ? null
+                : download?.phase == DownloadPhase.downloading ||
+                      download?.phase == DownloadPhase.retrying ||
+                      download?.phase == DownloadPhase.queued
                 ? () => downloads.pause(subscription)
                 : ready
                 ? (download?.active ?? false)
@@ -246,15 +296,18 @@ class SubscribedFilesList extends StatelessWidget {
                     children: [
                       info,
                       const SizedBox(height: 6),
-                      if (ready) ...[
+                      if (ready || hasUpdate) ...[
                         status,
                         Wrap(
                           alignment: WrapAlignment.end,
                           crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
                             downloadAction,
-                            saveAs,
-                            cancelDownload,
+                            if (hasUpdate) updateAction,
+                            if (ready) saveAs,
+                            if (downloads.canResume(subscription) ||
+                                (download?.active ?? false))
+                              cancelDownload,
                             remove,
                           ],
                         ),
@@ -289,6 +342,7 @@ class SubscribedFilesList extends StatelessWidget {
                             crossAxisAlignment: CrossAxisAlignment.end,
                             children: [
                               downloadAction,
+                              if (hasUpdate) updateAction,
                               if (ready) saveAs,
                               if (downloads.canResume(subscription) ||
                                   (download?.active ?? false))

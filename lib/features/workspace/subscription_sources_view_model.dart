@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import '../../core/models/file_subscription.dart';
 import '../../core/models/peer.dart';
+import '../../core/protocol/shared_catalog.dart';
 import 'remote_files_view_model.dart';
 
 /// 核对结果不落盘，重启后重新确认，不能恢复出虚假的在线状态。
@@ -30,7 +31,7 @@ class _SourceCheck {
     : model = RemoteFilesViewModel(fetchCatalog: fetch);
   final Peer peer;
   RemoteFilesViewModel? model;
-  Map<String, String>? versions;
+  Map<String, SharedFileMetadata>? files;
   Set<String> unavailable = {};
   final done = Completer<void>();
   bool finished = false;
@@ -50,6 +51,10 @@ class SubscriptionSourcesViewModel extends ChangeNotifier {
   Set<(String, String)> _keys = {};
   final _checks = <String, _SourceCheck>{};
   final _queue = <_SourceCheck>[];
+  // 暂缓只针对当前订阅与当前新版，换版本后不能沿用旧选择，也不授权文件写入。
+  final _deferred =
+      <(String, String), (String, String, String, int, String?)>{};
+  Map<(String, String), String> _subscribedVersions = {};
   int _active = 0;
   bool _disposed = false;
 
@@ -57,16 +62,58 @@ class SubscriptionSourcesViewModel extends ChangeNotifier {
     final check = _checks[subscription.sourceTerminalId];
     if (check == null) return SubscriptionSourceStatus.unavailable;
     if (!check.finished) return SubscriptionSourceStatus.checking;
-    final versions = check.versions;
-    if (versions == null) return SubscriptionSourceStatus.failed;
+    final files = check.files;
+    if (files == null) return SubscriptionSourceStatus.failed;
     if (check.unavailable.contains(subscription.file.shareId)) {
       return SubscriptionSourceStatus.unavailable;
     }
-    final version = versions[subscription.file.shareId];
-    if (version == null) return SubscriptionSourceStatus.withdrawn;
-    return version == subscription.file.version
+    final file = files[subscription.file.shareId];
+    if (file == null) return SubscriptionSourceStatus.withdrawn;
+    return file.version == subscription.file.version
         ? SubscriptionSourceStatus.shared
         : SubscriptionSourceStatus.changed;
+  }
+
+  /// 只返回当前已核验且仍可用的新版资料，不让失联或迟到清单成为更新选择依据。
+  /// 清单仅表示来源最近的状态，后续下载仍须重新核验版本、身份和摘要。
+  SharedFileMetadata? latestUpdate(FileSubscription subscription) {
+    if (_disposed ||
+        _subscribedVersions[subscription.key] != subscription.file.version ||
+        status(subscription) != SubscriptionSourceStatus.changed) {
+      return null;
+    }
+    return _checks[subscription.sourceTerminalId]?.files?[subscription
+        .file
+        .shareId];
+  }
+
+  (String, String, String, int, String?) _fingerprint(
+    FileSubscription subscription,
+    SharedFileMetadata file,
+  ) => (
+    subscription.file.version,
+    file.version,
+    file.name,
+    file.sizeBytes,
+    file.contentSha256,
+  );
+
+  bool isUpdateDeferred(FileSubscription subscription) {
+    final file = latestUpdate(subscription);
+    return file != null &&
+        _deferred[subscription.key] == _fingerprint(subscription, file);
+  }
+
+  /// 确认按钮必须提交仍在展示的那次结果；刷新、换址或撤销后拒绝旧弹窗的选择。
+  /// 只在本次会话暂缓提醒，不修改订阅、基线、下载断点或磁盘文件。
+  bool deferUpdate(
+    FileSubscription subscription,
+    SharedFileMetadata displayed,
+  ) {
+    if (!identical(latestUpdate(subscription), displayed)) return false;
+    _deferred[subscription.key] = _fingerprint(subscription, displayed);
+    notifyListeners();
+    return true;
   }
 
   /// 只在地址或订阅集合变化时重读，来源改名不会重复联网。
@@ -76,6 +123,10 @@ class SubscriptionSourcesViewModel extends ChangeNotifier {
   }) {
     if (_disposed) return;
     final nextKeys = subscriptions.map((s) => s.key).toSet();
+    _subscribedVersions = {
+      for (final s in subscriptions) s.key: s.file.version,
+    };
+    _deferred.removeWhere((key, value) => _subscribedVersions[key] != value.$1);
     final ids = nextKeys.map((key) => key.$1).toSet();
     final nextPeers = {
       for (final peer in peers)
@@ -159,11 +210,11 @@ class SubscriptionSourcesViewModel extends ChangeNotifier {
       await model.show(check.peer);
       final catalog = model.catalog;
       if (_current(check) && catalog != null) {
-        // 仅保留已订阅文件的版本结果，不长期缓存每个来源的完整清单。
-        check.versions = {
+        // 仅保留已订阅文件的展示资料，不长期缓存每个来源的完整清单。
+        check.files = {
           for (final file in catalog.files)
             if (_keys.contains((check.peer.terminalId, file.shareId)))
-              file.shareId: file.version,
+              file.shareId: file,
         };
         check.unavailable = {
           for (final file in catalog.files)
@@ -189,6 +240,8 @@ class SubscriptionSourcesViewModel extends ChangeNotifier {
       check.dispose();
     }
     _checks.clear();
+    _deferred.clear();
+    _subscribedVersions.clear();
     _discardStaleQueue();
     // 已开始请求由客户端超时释放，完成后不再通知已销毁的界面。
     super.dispose();

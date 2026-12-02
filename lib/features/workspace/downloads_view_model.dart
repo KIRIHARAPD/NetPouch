@@ -16,11 +16,21 @@ import '../../core/models/local_copy.dart';
 import '../../core/models/source_file_snapshot.dart';
 import '../../core/sharing/source_file_inspector.dart';
 import '../../core/transfer/local_copy_inspector.dart';
+import '../../core/models/subscription_update.dart';
+import '../../core/protocol/shared_catalog.dart';
+import '../../core/subscriptions/subscriptions_repository.dart';
+import '../../core/subscriptions/subscription_updates_repository.dart';
+import '../../core/models/file_replacement.dart';
+import '../../core/ports/file_replacement_service.dart';
+import '../../platform/windows_file_replacement.dart';
+
+part 'subscription_update_actions.dart';
 
 enum DownloadPhase {
   queued,
   retrying,
   choosing,
+  confirming,
   downloading,
   paused,
   awaitingSave,
@@ -48,12 +58,14 @@ class DownloadState {
       phase == DownloadPhase.queued ||
       phase == DownloadPhase.retrying ||
       phase == DownloadPhase.choosing ||
+      phase == DownloadPhase.confirming ||
       phase == DownloadPhase.downloading ||
       phase == DownloadPhase.saving;
   String get label => switch (phase) {
     DownloadPhase.queued => '排队中',
     DownloadPhase.retrying => '等待重试',
     DownloadPhase.choosing => '选择保存位置',
+    DownloadPhase.confirming => '确认覆盖',
     DownloadPhase.downloading => '$received / $total B',
     DownloadPhase.paused => '已暂停 · $received / $total B',
     DownloadPhase.awaitingSave => error == null ? '待保存' : '保存失败',
@@ -70,10 +82,14 @@ class DownloadsViewModel extends ChangeNotifier {
     FileDownloadService? service,
     DownloadLocationPicker? picker,
     LocalCopyInspector? copyInspector,
+    FileReplacementService? replacements,
+    this._subscriptions,
+    this._updates,
     int maxWaiting = 8,
     this.maxNetworkRetries = 2,
     this.retryBaseDelay = const Duration(seconds: 1),
-  }) : _service =
+  }) : _replacements = replacements ?? WindowsFileReplacement(),
+       _service =
            service ??
            FileDownloadService(targets: LocalDownloadTargetFactory()),
        _picker = picker ?? DownloadLocationPicker(),
@@ -90,6 +106,13 @@ class DownloadsViewModel extends ChangeNotifier {
     }
   }
   final FileDownloadService _service;
+  final FileReplacementService _replacements;
+  final _replacementReads = <Future<void>>{};
+  final _backupPaths = <(String, String), String>{};
+  final SubscriptionsRepository? _subscriptions;
+  final SubscriptionUpdatesRepository? _updates;
+  final _updateStates = <(String, String), DownloadState>{};
+  final _updateRuns = <Future<void>>{};
   final DownloadLocationPicker _picker;
   final DownloadTaskQueue _queue;
   final LocalCopyInspector _copyInspector;
@@ -107,6 +130,11 @@ class DownloadsViewModel extends ChangeNotifier {
   Future<void>? _closing;
   bool get busy => _queue.busy;
   int get waitingCount => _queue.waitingCount;
+
+  // 同库扩展只处理业务流程，由模型实例负责派发展示通知。
+  void _notifyUpdate() {
+    if (!_disposed) notifyListeners();
+  }
 
   LocalCopy? _localCopy(FileSubscription subscription) {
     final copy = _service.localCopies?.latest(
@@ -128,6 +156,10 @@ class DownloadsViewModel extends ChangeNotifier {
     final copy = _localCopy(subscription);
     return copy == null ? null : _copyStates[copy] ?? LocalCopyStatus.unchecked;
   }
+
+  /// 本地检查对应的已提交路径；暂停任务的目标位置不等同于已下载副本。
+  String? localCopyPath(FileSubscription subscription) =>
+      _localCopy(subscription)?.path;
 
   bool canCheckLocalCopy(FileSubscription subscription) =>
       !_disposed &&
@@ -186,7 +218,11 @@ class DownloadsViewModel extends ChangeNotifier {
     FileSubscription subscription,
     Future<void> Function(DownloadState? previous) run,
   ) {
-    if (_disposed || _queue.contains(subscription.key)) return Future.value();
+    if (_disposed ||
+        _queue.contains(subscription.key) ||
+        hasPendingUpdate(subscription)) {
+      return Future.value();
+    }
     final previous = state(subscription);
     final ticket = _queue.submit(
       subscription.key,
@@ -582,8 +618,9 @@ class DownloadsViewModel extends ChangeNotifier {
     Peer fallback,
     TransferCancellation token,
     String destination,
-    void Function(int, int) onProgress,
-  ) async {
+    void Function(int, int) onProgress, {
+    void Function(DownloadState)? retryState,
+  }) async {
     for (var attempt = 0; ; attempt++) {
       token.check();
       final peer = _currentPeer(subscription, fallback);
@@ -612,7 +649,7 @@ class DownloadsViewModel extends ChangeNotifier {
           subscription.file.shareId,
           subscription.file.version,
         );
-        _states[subscription.key] = DownloadState(
+        final retrying = DownloadState(
           DownloadPhase.retrying,
           received: partial?.received ?? 0,
           total: subscription.file.sizeBytes,
@@ -620,6 +657,11 @@ class DownloadsViewModel extends ChangeNotifier {
           error:
               '网络中断，将在 ${delay.inSeconds} 秒后重试（${attempt + 1}/$maxNetworkRetries）',
         );
+        if (retryState != null) {
+          retryState(retrying);
+        } else {
+          _states[subscription.key] = retrying;
+        }
         if (!_disposed) notifyListeners();
         await _waitRetry(delay, token);
       }
@@ -657,6 +699,9 @@ class DownloadsViewModel extends ChangeNotifier {
     // 中断退避等待；持久服务使用暂停，避免退出时把可恢复内容当成取消删除。
     return _closing = () async {
       await _service.close();
+      await Future.wait(_replacementReads.toList());
+      await Future.wait(_updateRuns.toList());
+      await _updates?.close();
       await Future.wait(_copyChecks.values.toList());
       super.dispose();
     }();

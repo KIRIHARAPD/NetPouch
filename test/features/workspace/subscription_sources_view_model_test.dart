@@ -27,6 +27,181 @@ SharedCatalog sourceCatalog(
 );
 
 void main() {
+  test('更新预览提供新版完整资料，只保留已订阅文件且不改写旧登记', () async {
+    final saved = subscription();
+    final old = saved.toJson();
+    final latest = SharedFileMetadata(
+      shareId: shareId,
+      name: '新版名称.txt',
+      sizeBytes: 99,
+      version: secondId,
+      contentSha256: 'a' * 64,
+    );
+    final model = SubscriptionSourcesViewModel(
+      fetchCatalog: (_, {required expectedTerminalId}) async => SharedCatalog(
+        terminalId: expectedTerminalId,
+        files: [
+          latest,
+          SharedFileMetadata(
+            shareId: secondId,
+            name: '未订阅.txt',
+            sizeBytes: 1,
+            version: secondId,
+          ),
+        ],
+      ),
+    );
+    addTearDown(model.dispose);
+    expect(model.latestUpdate(saved), isNull);
+    model.update(
+      peers: [peer(id: sourceId)],
+      subscriptions: [saved],
+    );
+    await model.refresh();
+    final preview = model.latestUpdate(saved)!;
+    expect(preview.name, '新版名称.txt');
+    expect(preview.sizeBytes, 99);
+    expect(preview.contentSha256, 'a' * 64);
+    expect(model.latestUpdate(subscription(id: secondId)), isNull);
+    expect(saved.toJson(), old);
+  });
+
+  test('暂不处理只匹配本次订阅和新版，刷新相同资料保留选择，再次更新重新提醒', () async {
+    final saved = subscription();
+    var revision = secondId;
+    var size = 42;
+    final model = SubscriptionSourcesViewModel(
+      fetchCatalog: (_, {required expectedTerminalId}) async => SharedCatalog(
+        terminalId: expectedTerminalId,
+        files: [
+          SharedFileMetadata(
+            shareId: shareId,
+            name: '文件.txt',
+            sizeBytes: size,
+            version: revision,
+          ),
+        ],
+      ),
+    );
+    addTearDown(model.dispose);
+    model.update(
+      peers: [peer(id: sourceId)],
+      subscriptions: [saved],
+    );
+    await model.refresh();
+    expect(model.deferUpdate(saved, model.latestUpdate(saved)!), true);
+    expect(model.isUpdateDeferred(saved), true);
+    expect(model.status(saved), SubscriptionSourceStatus.changed);
+    await model.refresh();
+    expect(model.isUpdateDeferred(saved), true);
+    // 即使来源错误地复用版本号，只要展示资料改变，也不能沿用之前的选择。
+    size = 43;
+    await model.refresh();
+    expect(model.isUpdateDeferred(saved), false);
+    model.deferUpdate(saved, model.latestUpdate(saved)!);
+    revision = shareId;
+    await model.refresh();
+    expect(model.isUpdateDeferred(saved), false);
+    expect(saved.file.version, version);
+  });
+
+  test('刷新中、刷新后旧结果以及来源消失后的旧弹窗都不能提交暂缓选择', () async {
+    final saved = subscription();
+    Completer<SharedCatalog>? gate;
+    final model = SubscriptionSourcesViewModel(
+      fetchCatalog: (_, {required expectedTerminalId}) =>
+          gate?.future ??
+          Future.value(sourceCatalog(expectedTerminalId, revision: secondId)),
+    );
+    addTearDown(model.dispose);
+    model.update(
+      peers: [peer(id: sourceId)],
+      subscriptions: [saved],
+    );
+    await model.refresh();
+    final old = model.latestUpdate(saved)!;
+    gate = Completer<SharedCatalog>();
+    final refreshing = model.refresh();
+    expect(model.latestUpdate(saved), isNull);
+    expect(model.deferUpdate(saved, old), false);
+    gate.complete(sourceCatalog(sourceId, revision: secondId));
+    await refreshing;
+    expect(model.deferUpdate(saved, old), false);
+    final current = model.latestUpdate(saved)!;
+    model.update(peers: [], subscriptions: [saved]);
+    expect(model.deferUpdate(saved, current), false);
+    expect(model.isUpdateDeferred(saved), false);
+  });
+
+  test('取消订阅再添加不会继承暂缓，已更新订阅拒绝使用旧版本弹窗', () async {
+    final saved = subscription();
+    final model = SubscriptionSourcesViewModel(
+      fetchCatalog: (_, {required expectedTerminalId}) async =>
+          sourceCatalog(expectedTerminalId, revision: secondId),
+    );
+    addTearDown(model.dispose);
+    model.update(
+      peers: [peer(id: sourceId)],
+      subscriptions: [saved],
+    );
+    await model.refresh();
+    final old = model.latestUpdate(saved)!;
+    model.deferUpdate(saved, old);
+    model.update(
+      peers: [peer(id: sourceId)],
+      subscriptions: [],
+    );
+    expect(model.deferUpdate(saved, old), false);
+    model.update(
+      peers: [peer(id: sourceId)],
+      subscriptions: [saved],
+    );
+    await model.refresh();
+    expect(model.isUpdateDeferred(saved), false);
+    model.update(
+      peers: [peer(id: sourceId)],
+      subscriptions: [subscription(revision: secondId)],
+    );
+    expect(model.latestUpdate(saved), isNull);
+    expect(model.deferUpdate(saved, model.latestUpdate(saved) ?? old), false);
+  });
+
+  test('不可用、停止共享及身份核验失败均不提供新版确认入口', () async {
+    final saved = subscription();
+    var response = 0;
+    final model = SubscriptionSourcesViewModel(
+      fetchCatalog: (_, {required expectedTerminalId}) async => SharedCatalog(
+        terminalId: response == 2 ? secondId : expectedTerminalId,
+        files: response == 1
+            ? []
+            : [
+                SharedFileMetadata(
+                  shareId: shareId,
+                  name: '文件.txt',
+                  sizeBytes: 42,
+                  version: secondId,
+                  available: response != 0,
+                ),
+              ],
+      ),
+    );
+    addTearDown(model.dispose);
+    model.update(
+      peers: [peer(id: sourceId)],
+      subscriptions: [saved],
+    );
+    for (final status in [
+      SubscriptionSourceStatus.unavailable,
+      SubscriptionSourceStatus.withdrawn,
+      SubscriptionSourceStatus.failed,
+    ]) {
+      await model.refresh();
+      expect(model.status(saved), status);
+      expect(model.latestUpdate(saved), isNull);
+      response++;
+    }
+  });
+
   test('恢复后重新核对共享状态，同来源只请求一次，改名不重复联网', () async {
     var requests = 0;
     final model = SubscriptionSourcesViewModel(

@@ -26,6 +26,12 @@
 | `core/models/local_copy.dart`、`core/transfer/local_copies_repository.dart` | 保存接收时的路径、来源版本、大小与摘要，同版本多路径各有基线 |
 | `core/ports/local_copies_store.dart`、`storage/local_copies_json_store.dart` | 本地副本基线的持久化接口和有界 JSON 读写 |
 | `core/transfer/local_copy_inspector.dart` | 只读重算整文件摘要，区分内容一致、修改、删除、无法检查和检查期间变化 |
+| `features/workspace/widgets/subscription_update_dialog.dart` | 对照新旧资料与本地检查，提供暂缓、新版另存、暂停、继续、登记重试及取消 |
+| `core/models/subscription_update.dart`、`core/subscriptions/subscription_updates_repository.dart` | 保存旧订阅快照、明确选择的新版及目标位置，独立于旧订阅和接收进度 |
+| `core/ports/subscription_updates_store.dart`、`storage/subscription_updates_json_store.dart` | 新版任务意图的有界 JSON 存储，正式启动时恢复，损坏拒绝覆盖 |
+| `core/models/file_replacement.dart`、`core/ports/file_replacement_service.dart` | 运行内覆盖确认、持久化磁盘意图和文件替换接口，恢复记录不代表覆盖许可 |
+| `platform/windows_file_replacement.dart` | Windows 原路径替换、保留旧文件备份、核验结果和无覆盖恢复缺失目标 |
+| `features/workspace/subscription_update_actions.dart` | 下载模型的同库扩展，复用运行槽及接收服务，协调新版另存、恢复和成功后的订阅登记 |
 | `core/transfer/download_task_queue.dart` | 单运行槽、最多 8 项等待、身份去重、公平调度与等待项撤销 |
 | `core/transfer/download_storage_error.dart` | 磁盘、权限、占用等错误类型及发生阶段，中文提示与诊断码分开 |
 | `core/ports/download_disk_space.dart`、`platform/windows_download_disk_space.dart` | 查询当前用户可用空间，为首次接收、续传及另存检查容量 |
@@ -71,3 +77,19 @@
 本地副本流程：`提交成功 → FileDownloadService._finish → LocalCopiesRepository.record → LocalCopiesJsonStore → 撤销完整断点`。基线失败不改变实际保存成功的事实，保留完整检查点，下次启动核验已提交文件后补记基线再清理。独立基线保留同一版本的多个另存路径，最近路径用于订阅行展示；不是完整传输历史。串行写盘成功才发布，损坏、未知版本、重复记录和超限文件拒绝恢复，不根据当前磁盘内容反向建立原始摘要。
 
 本地检查流程：`订阅行检查按钮 → DownloadsViewModel → LocalCopyInspector → SourceFileInspector → LocalSourceFileAccess`。最多同时检查两个本地文件，固定块只读计算整文件 SHA-256；同长度、同修改时间的修改也可识别。检查结果不写回基线，重启先显示未检查；另存后的旧基线结果不能成为新路径的结论。退出协作取消，等已开始的读取释放句柄；取消不是内容一致。结果只描述本次检查，不是原子快照，7.3 覆盖前必须再次确认目标状态。没有可信基线的旧下载不自动补建。
+
+更新对照流程：`来源有更新 → 查看更新 → 刷新来源 + 检查本地副本 → SubscriptionUpdateDialog → 用户选择`。`SubscriptionSourcesViewModel` 只缓存已订阅文件的展示资料，`latestUpdate` 拒绝不再订阅、不可用、失败、检查中和没有新版的状态。暂缓只在本次会话匹配当前订阅版本与新版的版本、名称、大小、摘要，相同新版刷新保留，资料变化重新提醒；提交选择仍核对当前展示对象。弹窗持续监听状态，来源撤销、消失或订阅改变后禁用旧选择。`localCopyPath` 返回检查对应的已提交路径，不能拿暂停下载目标当作已下载副本。查看、关闭和暂缓不操作文件或订阅。
+
+新版另存流程：`用户明确选择另存 → 共用 DownloadTaskQueue → 选择新位置 → 持久保存 SubscriptionUpdate → FileDownloadService 接收指定新版 → 完整校验与不覆盖提交 → 重读已保存文件并保存基线 → SubscriptionsRepository.acceptUpdate → 撤销更新意图`。旧订阅在成功提交前始终保留；普通下载不会抢占同一文件的更新任务。`subscription_update_actions.dart` 是下载模型的 `part`，复用队列、取消令牌和重试逻辑，展示状态与旧版本的 `_states` 分开，通过模型实例派发通知。
+
+更新意图最多 8 条 / 1 MiB，包含旧登记快照、新版完整资料及用户选择的绝对路径，不保存 IP 或覆盖许可。接收前先落盘，检查点仍按原来源 / 共享 / 版本保存。重启只恢复任务；继续固定原选版本，来源又更新时不能混用版本。旧订阅登记使用本次运行的注册令牌与对象核对，撤销后重新加入同一对象也会换令牌；跨重启按保存的旧登记快照核对。新版文件已保存但基线或订阅写入失败时，保留意图并显示重试登记，重试前重新读取真实文件，不重复请求来源；目标发生变化时保留旧订阅并拒绝登记。
+
+已提交结果必须匹配本任务的目标路径，不能借用先前取消任务的其他路径。目标冲突后另选位置，先更新意图再迁移已校验内容；重启仍知道用户选定的位置。取消仅撤销更新意图及确认归属的未完成临时文件，已提交文件始终保留；即使基线失败留下完整检查点，也撤销该恢复记录。退出暂停接收及本地检查，等待已开始的意图、取消和订阅保存，未返回的原生选择器不阻塞退出；订阅保存已开始时成功结果不回滚。
+
+覆盖流程：`原路径只读摘要 → 显示本地修改并确认 → 同卷专用目录接收新版 → 完整校验 → 持久化 started 与覆盖前摘要 → 再次核对原文件内容、元数据及订阅令牌 → ReplaceFileW(target, incoming, previous) → 核验新目标 → 保存最终基线、收束旧接收记录 → 更新订阅`。`ReplacementApproval` 只在内存中保留完整确认快照；持久化的 `FileReplacement` 包含目标、规范化父目录、随机 ID、提交意图与恢复摘要。任务清单写 v2、读 v1 / v2，v1 不接受覆盖字段，旧程序不能把覆盖接收位置误当作普通另存结果。
+
+专用目录为 `.netpouch-replace-UUID`，归属标记为 `owner`，接收结果为 `incoming`，旧文件备份为 `previous`，`replacement.json` 保存原路径与恢复摘要。清理仅限归属明确的空目录，所有已保存内容和备份均保留，不递归删除用户目录。备份不自动清理，其后续展示与清理策略由历史模块继续处理。
+
+Windows 实现依据 [ReplaceFileW 官方说明](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-replacefilew)。1177 部分失败可能已把旧文件改名到备份；只有原路径缺失且备份内容匹配恢复摘要时，才使用 `MoveFileEx(flags=0)` 无覆盖恢复。其他文件占据目标、备份变化或恢复失败时停止并报告备份位置。重启识别已提交结果需要持久提交意图、备份存在、新版接收结果已移走及最终目标摘要匹配，不只比较目标摘要；尚未完成的覆盖必须重新确认，成功结果仅补登记。取消已开始的覆盖会提示保留文件，不自动回滚已有修改。
+
+`FileDownloadService.acceptReplacementReceipt` 在最终路径基线保存后撤销原接收位置的完整检查点，并更新完成结果，避免基线失败后恢复出一个已不存在的接收副本。覆盖或恢复都会清除旧路径的内存检查结论。退出等待磁盘检查与准备，用户停留的确认弹窗不阻塞退出。路径探测和最终摘要检查仍不是原子条件交换，最后窗口内的并发修改可能进入备份，因此不自动删除备份；5.6 的原生文件身份限制仍未解决。
