@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:uuid/uuid.dart';
 
 import '../models/peer.dart';
 import '../models/peer_address.dart';
@@ -16,6 +17,9 @@ import 'checkpoint_digest.dart';
 import 'download_storage_error.dart';
 import '../ports/download_disk_space.dart';
 import 'local_copies_repository.dart';
+import 'transfer_history_repository.dart';
+import '../models/transfer_record.dart';
+import '../models/terminal_identity.dart';
 
 class _DownloadDigest implements Sink<Digest> {
   Digest? value;
@@ -56,6 +60,7 @@ class FileDownloadService {
     required this.targets,
     this.checkpoints,
     this.localCopies,
+    this.history,
     SharedCatalogClient? catalogClient,
     this.idleTimeout = const Duration(seconds: 15),
     this.checkpointBytes = 8 * 1024 * 1024,
@@ -68,6 +73,10 @@ class FileDownloadService {
   final DownloadTargetFactory targets;
   final DownloadCheckpointsStore? checkpoints;
   final LocalCopiesRepository? localCopies;
+  final TransferHistoryRepository? history;
+  final _taskIds = <(String, String, String), String>{};
+  final _staging = <(String, String, String)>{};
+  final _fileNames = <(String, String, String), String>{};
   final SharedCatalogClient _catalogClient;
   final Duration idleTimeout;
   final int checkpointBytes;
@@ -83,6 +92,84 @@ class FileDownloadService {
   final _records = <(String, String, String), DownloadCheckpoint>{};
   final _completed = <(String, String, String), DownloadReceipt>{};
   String? persistenceWarning;
+
+  /// 继续或人工重试沿用任务；一次已保存的下载再次发起时重新分配。
+  String? taskIdFor(String terminalId, String shareId, String version) {
+    final key = (terminalId, shareId, version);
+    return _completed.containsKey(key) && !_paused.containsKey(key)
+        ? null
+        : _taskIds[key];
+  }
+
+  HistoryOperation? _localHistory(
+    (String, String, String) key,
+    String path,
+    int size,
+    TransferActivity activity,
+  ) => history?.start(
+    taskId: _taskIds[key] ??= const Uuid().v4(),
+    providerId: key.$1,
+    requesterId: history!.localTerminalId,
+    shareId: key.$2,
+    version: key.$3,
+    name: _fileNames[key] ?? File(path).uri.pathSegments.last,
+    fileSize: size,
+    direction: TransferDirection.incoming,
+    activity: activity,
+    localPath: File(path).absolute.path,
+  );
+
+  Future<void> _commit(
+    DownloadTarget target,
+    (String, String, String) key,
+    String path,
+    int size,
+    TransferCancellation token, {
+    HistoryOperation? action,
+  }) async {
+    action ??= _localHistory(
+      key,
+      path,
+      size,
+      _staging.contains(key) ? TransferActivity.stage : TransferActivity.save,
+    );
+    try {
+      await target.commit(checkCancelled: token.check);
+      action?.finish(TransferResult.saved);
+    } catch (_) {
+      action?.finish(
+        token.isPaused
+            ? TransferResult.paused
+            : token.isCancelled
+            ? TransferResult.cancelled
+            : TransferResult.failed,
+        failure: TransferFailure.storage,
+      );
+      rethrow;
+    }
+  }
+
+  void _recoveredHistory(
+    (String, String, String) key,
+    DownloadReceipt receipt,
+    TransferActivity activity,
+  ) {
+    final logger = history;
+    if (logger == null) return;
+    logger.note(
+      taskId: _taskIds[key] ??= const Uuid().v4(),
+      providerId: key.$1,
+      shareId: key.$2,
+      version: key.$3,
+      name: _fileNames[key] ?? File(receipt.path).uri.pathSegments.last,
+      fileSize: receipt.sizeBytes,
+      activity: activity,
+      result: activity == TransferActivity.relocate
+          ? TransferResult.saved
+          : TransferResult.recovered,
+      localPath: File(receipt.path).absolute.path,
+    );
+  }
 
   Future<void> _checkCapacity(String destination, int additionalBytes) async {
     final guard = targets;
@@ -123,6 +210,8 @@ class FileDownloadService {
         temporaryId: target.temporaryId,
         parentPath: target.parentPath,
         prefixAlgorithm: CheckpointDigest.algorithm,
+        taskId: _taskIds[key],
+        staging: _staging.contains(key),
       );
     }
     if (record == null) {
@@ -171,8 +260,9 @@ class FileDownloadService {
   /// 只撤销检查点、不删除任何路径，避免重启仍把已移走的接收副本显示为保存失败。
   Future<void> acceptReplacementReceipt(
     (String, String, String) key,
-    DownloadReceipt receipt,
-  ) async {
+    DownloadReceipt receipt, {
+    String? taskId,
+  }) async {
     if (_done != null) throw const DownloadException('已有接收任务正在进行');
     final checkpoint = _records[key];
     final known =
@@ -195,14 +285,19 @@ class FileDownloadService {
     }
     _paused.remove(key);
     _completed[key] = receipt;
+    _taskIds.putIfAbsent(key, () => taskId ?? const Uuid().v4());
+    _recoveredHistory(key, receipt, TransferActivity.relocate);
+    _staging.remove(key);
   }
 
   /// 文件提交成功后先保存基线再删除完整断点；失败仍报告保存成功，保留断点供重启补记。
   Future<DownloadReceipt> _finish(
     (String, String, String) key,
-    DownloadReceipt receipt,
-  ) async {
+    DownloadReceipt receipt, {
+    bool recovered = false,
+  }) async {
     _completed[key] = receipt;
+    if (recovered) _recoveredHistory(key, receipt, TransferActivity.recovery);
     persistenceWarning = null;
     try {
       await localCopies?.record(key, receipt);
@@ -250,6 +345,8 @@ class FileDownloadService {
     }
     _records.addEntries(records.map((r) => MapEntry(r.key, r)));
     for (final record in records) {
+      _taskIds[record.key] = record.taskId ?? const Uuid().v4();
+      if (record.staging) _staging.add(record.key);
       PersistentDownloadTarget? target;
       String? error;
       try {
@@ -264,6 +361,7 @@ class FileDownloadService {
               sizeBytes: record.total,
               sha256Hex: record.sha256Hex,
             ),
+            recovered: true,
           );
           continue;
         }
@@ -308,6 +406,8 @@ class FileDownloadService {
       parentPath: target.parentPath,
       prefixAlgorithm: partial.prefixAlgorithm,
       readyToSave: partial.readyToSave,
+      taskId: _taskIds[key],
+      staging: _staging.contains(key),
     );
     await _changeRecords((records) => records[key] = record);
   }
@@ -320,12 +420,36 @@ class FileDownloadService {
     String version,
   ) async {
     final key = (terminalId, shareId, version);
+    final taskId = _taskIds[key];
+    final logger = history;
+    void noteCancellation() {
+      if (taskId != null && logger != null) {
+        logger.note(
+          taskId: taskId,
+          providerId: terminalId,
+          shareId: shareId,
+          version: version,
+          name: _fileNames[key] ?? '接收文件',
+          fileSize:
+              _paused[key]?.total ??
+              _records[key]?.total ??
+              _completed[key]?.sizeBytes ??
+              0,
+          activity: TransferActivity.cancel,
+          result: TransferResult.cancelled,
+        );
+      }
+    }
+
     final previous = _paused[key];
     if (previous == null) {
       // 已提交但基线或清理失败时仍可能有完整检查点。取消只撤销此记录，不删除最终文件。
       if (_completed.containsKey(key) && _records.containsKey(key)) {
         await _changeRecords((records) => records.remove(key));
       }
+      noteCancellation();
+      _taskIds.remove(key);
+      _staging.remove(key);
       return;
     }
     // 先撤销恢复记录，再清理确认归属的文件；损坏或失联的路径不参与删除。
@@ -334,6 +458,9 @@ class FileDownloadService {
     }
     await previous._target?.abort();
     if (identical(_paused[key], previous)) _paused.remove(key);
+    noteCancellation();
+    _taskIds.remove(key);
+    _staging.remove(key);
   }
 
   Stream<List<int>> _stored(
@@ -361,6 +488,8 @@ class FileDownloadService {
     bool resume = false,
     TransferCancellation? cancellation,
     void Function(int received, int total)? onProgress,
+    String? taskId,
+    bool staging = false,
   }) async {
     if (_closed) throw const DownloadException('下载服务已关闭');
     if (checkpoints != null && !_restored) {
@@ -379,6 +508,35 @@ class FileDownloadService {
     if (!resume && _paused.length >= 8) {
       throw const DownloadException('已暂停任务过多，请先继续或取消');
     }
+    if (taskId != null && !TerminalIdentity.isValidId(taskId)) {
+      throw const DownloadException('传输任务标识无效');
+    }
+    final operationId = resume
+        ? _taskIds[key] ?? taskId ?? const Uuid().v4()
+        : taskId ?? const Uuid().v4();
+    _taskIds[key] = operationId;
+    _fileNames[key] = expected.name;
+    if (staging) {
+      _staging.add(key);
+    } else if (!resume) {
+      _staging.remove(key);
+    }
+    final attemptId = const Uuid().v4();
+    final offset = previous?.received ?? 0;
+    final record = history?.start(
+      taskId: operationId,
+      providerId: peer.terminalId,
+      requesterId: history!.localTerminalId,
+      shareId: expected.shareId,
+      version: expected.version,
+      name: expected.name,
+      fileSize: expected.sizeBytes,
+      direction: TransferDirection.incoming,
+      attemptId: attemptId,
+      rangeRequested: offset > 0,
+      rangeStart: offset < expected.sizeBytes ? offset : null,
+      rangeEnd: offset < expected.sizeBytes ? expected.sizeBytes - 1 : null,
+    );
     final token = cancellation ?? TransferCancellation();
     final done = Completer<void>();
     _done = done;
@@ -393,6 +551,8 @@ class FileDownloadService {
     var hashClosed = false;
     var checkpointFailed = false;
     var verified = false;
+    var contentVerified = false;
+    HistoryOperation? saveAction;
     var savedOffset = received;
     final checkpointClock = Stopwatch()..start();
     final checkpointHash = CheckpointDigest();
@@ -501,6 +661,7 @@ class FileDownloadService {
                 sizeBytes: current.sizeBytes,
                 sha256Hex: current.contentSha256!,
               ),
+              recovered: true,
             );
           }
         }
@@ -538,6 +699,7 @@ class FileDownloadService {
         client.autoUncompress = false;
         client.connectionTimeout = idleTimeout;
         final connection = client;
+        if (record != null) record.requestIssued = true;
         unregister = token.listen(() => connection.close(force: true));
         final request = await client
             .getUrl(
@@ -550,6 +712,14 @@ class FileDownloadService {
             )
             .timeout(idleTimeout);
         request.followRedirects = false;
+        request.headers.set(FileTransferProtocol.taskHeader, operationId);
+        request.headers.set(FileTransferProtocol.attemptHeader, attemptId);
+        if (history != null) {
+          request.headers.set(
+            FileTransferProtocol.requesterHeader,
+            history!.localTerminalId,
+          );
+        }
         request.headers.set(
           FileTransferProtocol.terminalHeader,
           peer.terminalId,
@@ -567,6 +737,7 @@ class FileDownloadService {
           request.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-');
         }
         final response = await request.close().timeout(idleTimeout);
+        if (record != null) record.httpStatus = response.statusCode;
         token.check();
         if (response.statusCode !=
             (start > 0 ? HttpStatus.partialContent : HttpStatus.ok)) {
@@ -614,6 +785,7 @@ class FileDownloadService {
           throw const DownloadException('下载响应的身份、版本、区段或长度不匹配');
         }
         await for (final bytes in response.timeout(idleTimeout)) {
+          if (record != null) record.observedBytes += bytes.length;
           token.check();
           if (bytes.length > current.sizeBytes - received) {
             throw const DownloadException('下载内容超过声明大小');
@@ -648,9 +820,26 @@ class FileDownloadService {
         }
         // 先保存完整断点再提交；崩溃后可识别“已提交但记录尚未删除”的情况。
         verified = true;
+        contentVerified = true;
+        saveAction = _localHistory(
+          key,
+          destination,
+          received,
+          _staging.contains(key)
+              ? TransferActivity.stage
+              : TransferActivity.save,
+        );
         await saveProgress(readyToSave: true);
       }
-      await target.commit(checkCancelled: token.check);
+      contentVerified = true;
+      await _commit(
+        target,
+        key,
+        destination,
+        received,
+        token,
+        action: saveAction,
+      );
       committed = true;
       return await _finish(
         key,
@@ -760,6 +949,35 @@ class FileDownloadService {
           }
         }
       } finally {
+        final outcome = contentVerified && record?.requestIssued == true
+            ? TransferResult.received
+            : token.isPaused
+            ? TransferResult.paused
+            : token.isCancelled
+            ? TransferResult.cancelled
+            : failure == null
+            ? TransferResult.skipped
+            : TransferResult.failed;
+        record?.finish(
+          outcome,
+          failure: outcome != TransferResult.failed
+              ? null
+              : failure is DownloadStorageException
+              ? TransferFailure.storage
+              : failure is SocketException ||
+                    failure is HttpException ||
+                    failure is TimeoutException
+              ? TransferFailure.network
+              : TransferFailure.protocol,
+        );
+        saveAction?.finish(
+          token.isPaused
+              ? TransferResult.paused
+              : token.isCancelled
+              ? TransferResult.cancelled
+              : TransferResult.failed,
+          failure: TransferFailure.storage,
+        );
         _activeCancellation = null;
         _done = null;
         done.complete();
@@ -788,6 +1006,13 @@ class FileDownloadService {
     _done = done;
     _activeCancellation = token;
     DownloadTarget? pending;
+    var foundSaved = false;
+    final action = _localHistory(
+      key,
+      destination ?? partial.destination,
+      partial.total,
+      _staging.contains(key) ? TransferActivity.stage : TransferActivity.save,
+    );
     try {
       token.check();
       var target = partial._target;
@@ -801,6 +1026,7 @@ class FileDownloadService {
         );
         if (target == null) {
           _paused.remove(key);
+          foundSaved = true;
           return await _finish(
             key,
             DownloadReceipt(
@@ -808,6 +1034,7 @@ class FileDownloadService {
               sizeBytes: partial.total,
               sha256Hex: partial.sha256Hex,
             ),
+            recovered: true,
           );
         }
         partial = PausedDownload._(
@@ -879,7 +1106,14 @@ class FileDownloadService {
       }
       token.check();
       await _persistPaused(key, partial);
-      await target.commit(checkCancelled: token.check);
+      await _commit(
+        target,
+        key,
+        partial.destination,
+        partial.total,
+        token,
+        action: action,
+      );
       _paused.remove(key);
       return await _finish(
         key,
@@ -902,6 +1136,18 @@ class FileDownloadService {
       if (error is DownloadException) rethrow;
       throw const DownloadException('无法保存文件，可重试保存或另选位置');
     } finally {
+      action?.finish(
+        foundSaved
+            ? TransferResult.skipped
+            : token.isPaused
+            ? TransferResult.paused
+            : token.isCancelled
+            ? TransferResult.cancelled
+            : TransferResult.failed,
+        failure: foundSaved || token.isCancelled
+            ? null
+            : TransferFailure.storage,
+      );
       _activeCancellation = null;
       _done = null;
       done.complete();

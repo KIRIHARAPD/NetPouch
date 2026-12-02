@@ -13,6 +13,7 @@ import 'package:netpouch/core/subscriptions/subscriptions_repository.dart';
 import 'package:netpouch/core/subscriptions/subscription_updates_repository.dart';
 import 'package:netpouch/core/transfer/file_download_service.dart';
 import 'package:netpouch/core/transfer/local_copies_repository.dart';
+import 'package:netpouch/core/transfer/transfer_history_repository.dart';
 import 'package:netpouch/features/workspace/downloads_view_model.dart';
 import 'package:netpouch/platform/local_download_target.dart';
 import 'package:netpouch/storage/download_checkpoints_json_store.dart';
@@ -65,6 +66,7 @@ class UpdateHarness {
   SubscriptionUpdatesStore Function(SubscriptionUpdatesStore)? wrapUpdates;
   LocalCopiesStore Function(LocalCopiesStore)? wrapCopies;
   FileReplacementService? replacements;
+  TransferHistoryRepository? history;
   FileSubscription get subscription => subscriptions.subscriptions.single;
   String get destination => '${directory.path}/新版.txt';
   File get oldFile => File('${directory.path}/原副本.txt');
@@ -76,6 +78,7 @@ class UpdateHarness {
     SubscriptionUpdatesStore Function(SubscriptionUpdatesStore)? wrapUpdates,
     LocalCopiesStore Function(LocalCopiesStore)? wrapCopies,
     FileReplacementService? replacements,
+    TransferHistoryRepository? history,
   }) async {
     final h = UpdateHarness(
       await Directory.systemTemp.createTemp('netpouch-update-save-'),
@@ -85,6 +88,7 @@ class UpdateHarness {
     h.wrapUpdates = wrapUpdates;
     h.wrapCopies = wrapCopies;
     h.replacements = replacements;
+    h.history = history;
     await h.open();
     await h.subscriptions.add(savedSubscription());
     await h.oldFile.writeAsString('用户修改过的本地内容');
@@ -116,6 +120,7 @@ class UpdateHarness {
       targets: LocalDownloadTargetFactory(),
       checkpoints: checkpoints,
       localCopies: copies,
+      history: history,
     );
     await service.restore();
     picker = PickerStub()..selected = destination;
@@ -146,6 +151,7 @@ class UpdateHarness {
     await model.close();
     await subscriptions.close();
     await server.close();
+    await history?.close();
     await directory.delete(recursive: true);
   }
 }

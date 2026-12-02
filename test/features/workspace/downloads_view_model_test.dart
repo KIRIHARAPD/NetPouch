@@ -37,6 +37,8 @@ class DownloadStub extends FileDownloadService {
     bool resume = false,
     TransferCancellation? cancellation,
     void Function(int received, int total)? onProgress,
+    String? taskId,
+    bool staging = false,
   }) async {
     calls++;
     onProgress?.call(1, 3);

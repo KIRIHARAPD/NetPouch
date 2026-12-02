@@ -42,7 +42,7 @@ class TransferCancellation {
   }
 }
 
-/// 单次成功接收或恢复提交后的结果；完整历史由后续独立存储负责。
+/// 单次成功接收或恢复提交后的结果；完整历史由独立记录器负责。
 class DownloadReceipt {
   const DownloadReceipt({
     required this.path,
@@ -59,5 +59,9 @@ abstract final class FileTransferProtocol {
   static const terminalHeader = 'x-netpouch-terminal-id';
   static const versionHeader = 'x-netpouch-file-version';
   static const sizeHeader = 'x-netpouch-file-size';
+  // 兼容旧端的可选关联字段，不用于身份认证，也不包含本机路径。
+  static const requesterHeader = 'x-netpouch-requester-id';
+  static const taskHeader = 'x-netpouch-transfer-id';
+  static const attemptHeader = 'x-netpouch-attempt-id';
   static String etag(String digest) => '"sha256:$digest"';
 }

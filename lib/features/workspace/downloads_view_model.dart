@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:uuid/uuid.dart';
 
 import '../../core/models/file_subscription.dart';
 import '../../core/models/peer.dart';
@@ -620,7 +621,18 @@ class DownloadsViewModel extends ChangeNotifier {
     String destination,
     void Function(int, int) onProgress, {
     void Function(DownloadState)? retryState,
+    String? taskId,
+    bool staging = false,
   }) async {
+    // 在重试循环外确定任务号，即使首次连接没有留下断点也能关联下一次请求。
+    final operationId =
+        taskId ??
+        _service.taskIdFor(
+          subscription.sourceTerminalId,
+          subscription.file.shareId,
+          subscription.file.version,
+        ) ??
+        const Uuid().v4();
     for (var attempt = 0; ; attempt++) {
       token.check();
       final peer = _currentPeer(subscription, fallback);
@@ -632,6 +644,8 @@ class DownloadsViewModel extends ChangeNotifier {
           resume: canResume(subscription),
           cancellation: token,
           onProgress: onProgress,
+          taskId: operationId,
+          staging: staging,
         );
       } catch (error) {
         token.check();

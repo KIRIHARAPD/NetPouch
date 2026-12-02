@@ -40,6 +40,8 @@ class QueuedService extends FileDownloadService {
     bool resume = false,
     TransferCancellation? cancellation,
     void Function(int, int)? onProgress,
+    String? taskId,
+    bool staging = false,
   }) async {
     requests.add(expected.shareId);
     sources.add(peer);

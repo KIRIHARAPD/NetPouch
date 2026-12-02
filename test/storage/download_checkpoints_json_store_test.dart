@@ -58,7 +58,7 @@ void main() {
     expect(record.prefixAlgorithm, 'sha256');
     expect(record.received, 1);
     await store.save([record]);
-    expect((jsonDecode(await store.file.readAsString()) as Map)['version'], 3);
+    expect((jsonDecode(await store.file.readAsString()) as Map)['version'], 4);
     expect((await store.load()).single.prefixSha256, old['prefixSha256']);
   });
 
@@ -84,7 +84,7 @@ void main() {
         ],
       },
       {
-        'version': 4,
+        'version': 5,
         'downloads': [record],
       },
       {

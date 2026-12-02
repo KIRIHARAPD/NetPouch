@@ -16,8 +16,11 @@ class DownloadCheckpoint {
     required this.parentPath,
     this.prefixAlgorithm = 'sha256',
     this.readyToSave = false,
+    this.taskId,
+    this.staging = false,
   }) {
-    if ((readyToSave && received != total) ||
+    if ((taskId != null && !TerminalIdentity.isValidId(taskId!)) ||
+        (readyToSave && received != total) ||
         !['sha256', CheckpointDigest.algorithm].contains(prefixAlgorithm) ||
         ![
           terminalId,
@@ -50,6 +53,10 @@ class DownloadCheckpoint {
   final String temporaryId;
   final String parentPath;
   final String prefixAlgorithm;
+  // 新检查点关联同一逻辑任务；旧格式没有关联号，不从 IP 或历史条目猜测。
+  final String? taskId;
+  // 覆盖用的内部接收副本不能统计为最终文件保存，重启后继续保留这个区别。
+  final bool staging;
 
   /// 仅在整文件及实际磁盘内容均已校验后置位，不能由“进度为 100%”推断。
   final bool readyToSave;
@@ -69,6 +76,8 @@ class DownloadCheckpoint {
         ].every((key) => value[key] is String) ||
         value['received'] is! int ||
         value['total'] is! int ||
+        (value.containsKey('taskId') && value['taskId'] is! String) ||
+        (value.containsKey('staging') && value['staging'] is! bool) ||
         (value.containsKey('readyToSave') && value['readyToSave'] is! bool) ||
         (value.containsKey('prefixAlgorithm') &&
             value['prefixAlgorithm'] is! String)) {
@@ -87,6 +96,8 @@ class DownloadCheckpoint {
       parentPath: value['parentPath'] as String,
       prefixAlgorithm: value['prefixAlgorithm'] as String? ?? 'sha256',
       readyToSave: value['readyToSave'] as bool? ?? false,
+      taskId: value['taskId'] as String?,
+      staging: value['staging'] as bool? ?? false,
     );
   }
 
@@ -103,5 +114,7 @@ class DownloadCheckpoint {
     'parentPath': parentPath,
     'prefixAlgorithm': prefixAlgorithm,
     'readyToSave': readyToSave,
+    'taskId': ?taskId,
+    'staging': staging,
   };
 }

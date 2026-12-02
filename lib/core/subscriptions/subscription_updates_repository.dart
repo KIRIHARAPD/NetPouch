@@ -46,6 +46,7 @@ class SubscriptionUpdatesRepository {
       previous: expected.previous,
       file: expected.file,
       destination: destination,
+      taskId: expected.taskId,
     );
     await _change((next) {
       if (!identical(next[expected.key], expected)) {
@@ -69,6 +70,7 @@ class SubscriptionUpdatesRepository {
       previous: expected.previous,
       file: expected.file,
       destination: expected.destination,
+      taskId: expected.taskId,
       replacement: plan.beginning(approval),
     );
     await _change((next) {

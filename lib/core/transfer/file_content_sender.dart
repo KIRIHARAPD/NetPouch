@@ -5,6 +5,12 @@ import 'dart:math' as math;
 import 'package:crypto/crypto.dart';
 
 import '../models/terminal_identity.dart';
+import '../models/shared_file.dart';
+import '../models/transfer_record.dart';
+import 'transfer_history_repository.dart';
+
+import 'package:uuid/uuid.dart';
+
 import '../ports/source_file_access.dart';
 import '../sharing/shared_files_repository.dart';
 import 'download_models.dart';
@@ -27,6 +33,7 @@ class FileContentSender {
     required this.terminalId,
     required this.isAvailable,
     this.sourceRevision,
+    this.history,
     this.idleTimeout = const Duration(seconds: 15),
   });
   final SharedFilesRepository repository;
@@ -35,17 +42,41 @@ class FileContentSender {
   final bool Function(String) isAvailable;
   final Object? Function(String)? sourceRevision;
   final Duration idleTimeout;
+  final TransferHistoryRepository? history;
+
+  String? _reported(HttpRequest request, String name) {
+    final values = request.headers[name];
+    return values?.length == 1 && TerminalIdentity.isValidId(values!.single)
+        ? values.single
+        : null;
+  }
+
   final _active = <HttpResponse, Completer<void>>{};
+  final _requests = <Completer<void>>{};
   bool _closed = false;
   Future<void>? _closing;
 
   Future<void> _reject(HttpResponse response, int status) async {
     response.statusCode = status;
     response.contentLength = 0;
-    await response.close();
+    await response.close().timeout(idleTimeout);
   }
 
   Future<void> handle(HttpRequest request) async {
+    if (_closed) {
+      return _reject(request.response, HttpStatus.serviceUnavailable);
+    }
+    final done = Completer<void>();
+    _requests.add(done);
+    try {
+      await _handle(request);
+    } finally {
+      _requests.remove(done);
+      done.complete();
+    }
+  }
+
+  Future<void> _handle(HttpRequest request) async {
     final response = request.response;
     final parts = request.uri.pathSegments;
     if (parts.length != 4 ||
@@ -72,6 +103,54 @@ class FileContentSender {
     if (file == null || token == null) {
       return _reject(response, HttpStatus.notFound);
     }
+    final range = request.headers.value(HttpHeaders.rangeHeader);
+    final parsed = range == null
+        ? null
+        : ByteRange.parseRequest(range, file.sizeBytes);
+    final event = history?.start(
+      taskId:
+          _reported(request, FileTransferProtocol.taskHeader) ??
+          const Uuid().v4(),
+      providerId: terminalId,
+      requesterId: _reported(request, FileTransferProtocol.requesterHeader),
+      shareId: file.shareId!,
+      version: file.version!,
+      requestedVersion: _reported(request, FileTransferProtocol.versionHeader),
+      name: file.name,
+      fileSize: file.sizeBytes,
+      direction: TransferDirection.outgoing,
+      attemptId: _reported(request, FileTransferProtocol.attemptHeader),
+      rangeRequested: range != null,
+      rangeStart: range == null
+          ? (file.sizeBytes > 0 ? 0 : null)
+          : parsed?.start,
+      rangeEnd: range == null
+          ? (file.sizeBytes > 0 ? file.sizeBytes - 1 : null)
+          : parsed?.end,
+    );
+    if (event != null) event.requestIssued = true;
+    try {
+      await _send(request, file, token, event);
+    } catch (_) {
+      event?.finish(TransferResult.failed, failure: TransferFailure.protocol);
+      rethrow;
+    } finally {
+      if (event != null) event.httpStatus = response.statusCode;
+      event?.finish(
+        TransferResult.rejected,
+        failure: TransferFailure.unavailable,
+      );
+    }
+  }
+
+  Future<void> _send(
+    HttpRequest request,
+    SharedFile file,
+    Object token,
+    HistoryOperation? event,
+  ) async {
+    final response = request.response;
+    final parts = request.uri.pathSegments;
     if (!isAvailable(parts[2]) || file.contentSha256 == null) {
       return _reject(response, HttpStatus.serviceUnavailable);
     }
@@ -163,6 +242,7 @@ class FileContentSender {
         hash.add(bytes);
         sent += bytes.length;
         response.add(bytes);
+        if (event != null) event.observedBytes += bytes.length;
         await response.flush().timeout(idleTimeout);
       }
       if (((range == null || range.end == source.sizeBytes - 1) &&
@@ -180,7 +260,9 @@ class FileContentSender {
       reader = null;
       if (!current()) throw const DownloadException('共享已停止或版本已改变');
       await response.close().timeout(idleTimeout);
-    } catch (_) {
+      if (event != null) event.httpStatus = response.statusCode;
+      event?.finish(TransferResult.sent);
+    } catch (error) {
       if (headersSent) {
         await _abort(response);
       } else {
@@ -188,6 +270,15 @@ class FileContentSender {
           await _reject(response, HttpStatus.serviceUnavailable);
         } catch (_) {}
       }
+      if (event != null) event.httpStatus = response.statusCode;
+      event?.finish(
+        headersSent ? TransferResult.failed : TransferResult.rejected,
+        failure: _closed
+            ? TransferFailure.stopped
+            : error is IOException || error is TimeoutException
+            ? TransferFailure.network
+            : TransferFailure.protocol,
+      );
     } finally {
       try {
         await reader?.close();
@@ -216,6 +307,7 @@ class FileContentSender {
       final active = Map<HttpResponse, Completer<void>>.of(_active);
       await Future.wait(active.keys.map(_abort));
       await Future.wait(active.values.map((done) => done.future));
+      await Future.wait(_requests.map((done) => done.future).toList());
     }();
   }
 }

@@ -14,6 +14,8 @@ import '../core/subscriptions/subscriptions_repository.dart';
 import '../storage/subscriptions_json_store.dart';
 import '../storage/download_checkpoints_json_store.dart';
 import '../core/transfer/file_download_service.dart';
+import '../core/transfer/transfer_history_repository.dart';
+import '../storage/transfer_history_json_store.dart';
 import '../core/transfer/local_copies_repository.dart';
 import '../core/subscriptions/subscription_updates_repository.dart';
 import '../storage/subscription_updates_json_store.dart';
@@ -33,6 +35,7 @@ typedef AppSession = ({
   SharedFilesRepository sharedFiles,
   SubscriptionsRepository subscriptions,
   DownloadsViewModel downloads,
+  TransferHistoryRepository history,
   TerminalIdentityRepository terminal,
   AppRuntime runtime,
   NetworkPreparationResult networkPreparation,
@@ -95,6 +98,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
     SubscriptionsRepository? subscriptions;
     SharedFilesRepository? repository;
     DownloadsViewModel? downloads;
+    TransferHistoryRepository? history;
     AppRuntime? runtime;
     try {
       repository = SharedFilesRepository(store: store);
@@ -111,9 +115,23 @@ class _AppBootstrapState extends State<AppBootstrap> {
         ),
       );
       await localCopies.restore();
+      final identity = await identityStore.loadOrCreate();
+      terminal = TerminalIdentityRepository(
+        identity: identity,
+        store: identityStore,
+      );
+      final transferHistory = TransferHistoryRepository(
+        localTerminalId: identity.terminalId,
+        store: TransferHistoryJsonStore(
+          File('${store.file.parent.path}/transfer_history.json'),
+        ),
+      );
+      history = transferHistory;
+      await transferHistory.restore();
       final downloadService = FileDownloadService(
         targets: LocalDownloadTargetFactory(),
         localCopies: localCopies,
+        history: transferHistory,
         checkpoints: DownloadCheckpointsJsonStore(
           File('${store.file.parent.path}/download_checkpoints.json'),
         ),
@@ -130,11 +148,6 @@ class _AppBootstrapState extends State<AppBootstrap> {
         updates: updates,
       );
       await downloadService.restore();
-      final identity = await identityStore.loadOrCreate();
-      terminal = TerminalIdentityRepository(
-        identity: identity,
-        store: identityStore,
-      );
       if (!mounted || _exiting) {
         throw StateError('应用在启动过程中已关闭');
       }
@@ -144,7 +157,12 @@ class _AppBootstrapState extends State<AppBootstrap> {
       if (!mounted || _exiting) {
         throw StateError('应用在启动过程中已关闭');
       }
-      runtime = _createRuntime(terminal, networkPreparation, repository);
+      runtime = _createRuntime(
+        terminal,
+        networkPreparation,
+        repository,
+        transferHistory,
+      );
       final runtimeStartError = await _startRuntime(runtime);
       if (!mounted || _exiting) {
         throw StateError('应用在启动过程中已关闭');
@@ -153,6 +171,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
         sharedFiles: repository,
         subscriptions: subscriptions,
         downloads: downloads,
+        history: transferHistory,
         terminal: terminal,
         runtime: runtime,
         networkPreparation: networkPreparation,
@@ -168,7 +187,11 @@ class _AppBootstrapState extends State<AppBootstrap> {
           try {
             await downloads?.close();
           } finally {
-            await subscriptions?.close();
+            try {
+              await history?.close();
+            } finally {
+              await subscriptions?.close();
+            }
           }
         } finally {
           try {
@@ -198,7 +221,11 @@ class _AppBootstrapState extends State<AppBootstrap> {
         try {
           await session.downloads.close();
         } finally {
-          await session.subscriptions.close();
+          try {
+            await session.history.close();
+          } finally {
+            await session.subscriptions.close();
+          }
         }
       } finally {
         try {
@@ -214,9 +241,11 @@ class _AppBootstrapState extends State<AppBootstrap> {
     TerminalIdentityRepository terminal,
     NetworkPreparationResult preparation,
     SharedFilesRepository sharedFiles,
+    TransferHistoryRepository history,
   ) => AppRuntime(
     terminalRepository: terminal,
     sharedFilesRepository: sharedFiles,
+    history: history,
     platform: PeerPlatform.values.firstWhere(
       (platform) => platform.name == Platform.operatingSystem,
       orElse: () => PeerPlatform.unknown,
@@ -317,6 +346,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
         session.terminal,
         preparation,
         session.sharedFiles,
+        session.history,
       );
       final error = await _startRuntime(replacement);
       if (!mounted || _exiting) {
@@ -327,6 +357,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
         sharedFiles: session.sharedFiles,
         subscriptions: session.subscriptions,
         downloads: session.downloads,
+        history: session.history,
         terminal: session.terminal,
         runtime: replacement,
         networkPreparation: preparation,

@@ -17,6 +17,7 @@ import '../core/sharing/shared_sources_service.dart';
 import '../core/sharing/shared_source_inspector.dart';
 import '../core/sharing/source_file_inspector.dart';
 import '../core/transfer/file_content_sender.dart';
+import '../core/transfer/transfer_history_repository.dart';
 import '../platform/local_source_file_access.dart';
 import '../platform/local_source_file_watcher.dart';
 import '../core/terminal/terminal_identity_repository.dart';
@@ -34,6 +35,7 @@ class AppRuntime {
     this._publisher,
     this._discovery,
     PeerRegistry? peerRegistry,
+    TransferHistoryRepository? history,
   }) : _terminalId = terminalRepository.identity.terminalId,
        _peerRegistry =
            peerRegistry ??
@@ -61,6 +63,7 @@ class AppRuntime {
               repository: sharedFilesRepository,
               access: LocalSourceFileAccess(),
               terminalId: _terminalId,
+              history: history,
               isAvailable: (id) =>
                   _sharedSources?.statusOf(id) == SharedSourceStatus.ready,
               sourceRevision: (id) => _sharedSources?.readToken(id),

@@ -215,6 +215,7 @@ extension SubscriptionUpdateActions on DownloadsViewModel {
           file: latest,
           destination: File(destination).absolute.path,
           replacement: prepared,
+          taskId: const Uuid().v4(),
         );
       } else if (!task.matches(subscription)) {
         throw const DownloadException('订阅已变化，请取消旧更新任务后重试');
@@ -424,6 +425,8 @@ extension SubscriptionUpdateActions on DownloadsViewModel {
             _notifyUpdate();
           },
           retryState: (state) => _updateStates[task.key] = state,
+          taskId: task.taskId,
+          staging: task.replacement != null,
         );
       }
       token.check();
@@ -500,7 +503,11 @@ extension SubscriptionUpdateActions on DownloadsViewModel {
       }
       token.check();
       if (task.replacement != null) {
-        await _service.acceptReplacementReceipt(key, receipt);
+        await _service.acceptReplacementReceipt(
+          key,
+          receipt,
+          taskId: task.taskId,
+        );
         token.check();
       }
       _updateStates[task.key] = DownloadState(
