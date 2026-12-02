@@ -8,6 +8,7 @@ import '../../core/models/peer.dart';
 import '../../core/transfer/download_models.dart';
 import '../../core/transfer/file_download_service.dart';
 import '../../core/transfer/download_task_queue.dart';
+import '../../core/transfer/download_storage_error.dart';
 import '../../platform/download_location_picker.dart';
 import '../../platform/local_download_target.dart';
 
@@ -339,7 +340,7 @@ class DownloadsViewModel extends ChangeNotifier {
           DownloadPhase.cancelled,
         );
       }
-    } catch (_) {
+    } catch (error) {
       final old = state(subscription);
       if (!_disposed) {
         _states[subscription.key] = DownloadState(
@@ -349,7 +350,9 @@ class DownloadsViewModel extends ChangeNotifier {
           received: old?.received ?? 0,
           total: old?.total ?? 0,
           path: old?.path,
-          error: '无法清理临时文件，请重试取消',
+          error: error is DownloadStorageException
+              ? error.message
+              : '无法清理临时文件，请重试取消',
         );
       }
     }
@@ -463,6 +466,10 @@ class DownloadsViewModel extends ChangeNotifier {
                 ? '下载已中断，请让 iOS 提供方将应用切换到前台，并保持到下载完成'
                 : error is DownloadException
                 ? error.message
+                : error is TimeoutException
+                ? '来源长时间未响应，请检查网络后重试'
+                : error is SocketException || error is HttpException
+                ? '连接已中断或来源不可达，请检查网络后重试'
                 : '无法完成下载，请检查网络和保存位置后重试');
         _states[key] = DownloadState(
           checkpoint != null

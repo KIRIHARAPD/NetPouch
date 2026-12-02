@@ -13,6 +13,8 @@ import 'byte_range.dart';
 import 'download_models.dart';
 import 'download_checkpoint.dart';
 import 'checkpoint_digest.dart';
+import 'download_storage_error.dart';
+import '../ports/download_disk_space.dart';
 
 class _DownloadDigest implements Sink<Digest> {
   Digest? value;
@@ -78,6 +80,81 @@ class FileDownloadService {
   final _records = <(String, String, String), DownloadCheckpoint>{};
   final _completed = <(String, String, String), DownloadReceipt>{};
   String? persistenceWarning;
+
+  Future<void> _checkCapacity(String destination, int additionalBytes) async {
+    final guard = targets;
+    if (guard is DownloadCapacityGuard) {
+      await (guard as DownloadCapacityGuard).ensureCapacity(
+        destination,
+        additionalBytes,
+      );
+    }
+  }
+
+  /// 写入或读取故障不删除已确认的断点。重开时只采用已核验偏移，并丢弃失败写入的尾部。
+  Future<void> _retainStorageFailure(
+    (String, String, String) key,
+    ResumableDownloadTarget target,
+    SharedFileMetadata current,
+    String destination,
+    int received,
+    String prefix,
+    DownloadStorageException error,
+  ) async {
+    try {
+      await target.suspend();
+    } catch (_) {
+      // 平台适配器保证刷新失败仍关闭句柄；后续读取判断已确认前缀是否还可使用。
+    }
+    var record = _records[key];
+    if (record == null && target is PersistentDownloadTarget) {
+      record = DownloadCheckpoint(
+        terminalId: key.$1,
+        shareId: key.$2,
+        version: key.$3,
+        destination: File(destination).absolute.path,
+        received: received,
+        total: current.sizeBytes,
+        sha256Hex: current.contentSha256!,
+        prefixSha256: prefix,
+        temporaryId: target.temporaryId,
+        parentPath: target.parentPath,
+        prefixAlgorithm: CheckpointDigest.algorithm,
+      );
+    }
+    if (record == null) {
+      // 不具备恢复能力的目标不能冒充有效断点，也不报告成功。
+      await target.abort();
+      return;
+    }
+    PersistentDownloadTarget? restored;
+    try {
+      final factory = targets;
+      if (factory is PersistentDownloadTargetFactory) {
+        restored = await factory.restore(record);
+      }
+    } catch (_) {
+      // 磁盘已拔出或权限仍未恢复时只保留记录，不继续操作其路径。
+    }
+    _paused[key] = PausedDownload._(
+      record.destination,
+      record.received,
+      record.total,
+      record.sha256Hex,
+      record.prefixSha256,
+      restored,
+      prefixAlgorithm: record.prefixAlgorithm,
+      readyToSave: record.readyToSave,
+    )..recoveryError = error.message;
+    // 已有持久记录无需重写，磁盘满时也不会因为再次保存失败而撤销它。
+    if (checkpoints != null && !_records.containsKey(key) && restored != null) {
+      try {
+        await _persistPaused(key, _paused[key]!);
+      } catch (_) {
+        _paused[key]!.recoveryError = '${error.message}；进度尚未保存，请勿退出';
+      }
+    }
+  }
 
   DownloadReceipt? recovered(
     String terminalId,
@@ -291,8 +368,9 @@ class FileDownloadService {
         );
         savedOffset = received;
         checkpointClock.reset();
-      } catch (_) {
+      } catch (error) {
         checkpointFailed = true;
+        if (error is DownloadStorageException) rethrow;
         throw const DownloadException('下载进度保存失败，已暂停接收，请检查保存位置后继续');
       }
     }
@@ -344,6 +422,8 @@ class FileDownloadService {
                   previous.sha256Hex != current.contentSha256))) {
         throw const DownloadException('来源文件有更新，请重新确认订阅版本后下载');
       }
+      await _checkCapacity(destination, current.sizeBytes - received);
+      token.check();
       if (previous == null) {
         target = await targets.create(destination);
       } else {
@@ -437,6 +517,14 @@ class FileDownloadService {
                 ? '来源未返回续传区段，已拒绝追加完整响应'
                 : response.statusCode == HttpStatus.preconditionFailed
                 ? '来源文件版本已改变，请刷新后重试'
+                : response.statusCode == HttpStatus.notFound
+                ? '来源已停止共享此文件，请刷新来源清单'
+                : response.statusCode == HttpStatus.serviceUnavailable
+                ? '来源暂不可用或正在处理其他传输，请稍后重试'
+                : response.statusCode == HttpStatus.conflict
+                ? '来源终端身份不匹配，请重新发现后重试'
+                : response.statusCode == HttpStatus.requestedRangeNotSatisfiable
+                ? '来源无法提供所需区段，请刷新文件版本后重试'
                 : '下载请求失败：HTTP 状态码为 ${response.statusCode}',
           );
         }
@@ -527,64 +615,94 @@ class FileDownloadService {
       client?.close(force: true);
       try {
         if (!committed && target != null) {
-          final network =
-              failure is SocketException ||
-              failure is HttpException ||
-              failure is TimeoutException;
-          final unchangedPrefix =
-              previous != null && prefixReady && received == previous.received;
-          final retain =
-              (!_closed || checkpoints != null) &&
+          if (failure is DownloadStorageException &&
+              failure.stage != DownloadStorageStage.checkpoint &&
+              !verified &&
               !(!token.isPaused && token.isCancelled) &&
-              (token.isPaused ||
-                  verified ||
-                  checkpointFailed ||
-                  (prefixReady && network && received > 0) ||
-                  unchangedPrefix);
-          if (retain && target is ResumableDownloadTarget && current != null) {
-            try {
-              await target.suspend();
-              if (await target.length() != received) {
-                throw const DownloadException('续传临时文件长度已改变');
-              }
-              if (!prefixReady && previous != null) {
-                _paused[key] = previous;
-              } else {
-                if (!hashClosed) {
-                  hash.close();
-                  hashClosed = true;
-                }
-                final partial = PausedDownload._(
-                  destination,
-                  received,
-                  current.sizeBytes,
-                  current.contentSha256!,
-                  checkpointHash.snapshot,
-                  target,
-                  prefixAlgorithm: CheckpointDigest.algorithm,
-                  readyToSave: verified,
-                );
-                if (verified && !token.isCancelled) {
-                  partial.recoveryError = '文件已接收，但保存失败，可重试保存或另存';
-                }
-                _paused[key] = partial;
-                try {
-                  await _persistPaused(key, partial);
-                } catch (_) {
-                  partial.recoveryError = '下载进度保存失败，本次运行仍可继续，请勿退出';
-                  throw DownloadException(partial.recoveryError!);
-                }
-              }
-            } catch (_) {
-              // 保存检查点失败时仍保留本次运行内的进度，不能顺手删除旧记录引用的文件。
-              if (!_paused.containsKey(key)) await target.abort();
-              rethrow;
+              target is ResumableDownloadTarget &&
+              current != null) {
+            await _retainStorageFailure(
+              key,
+              target,
+              current,
+              destination,
+              received,
+              checkpointHash.snapshot,
+              failure,
+            );
+            // 校验旧前缀期间仍可能收到取消请求，不能把已取消任务重新留在暂停列表。
+            if (token.isCancelled && !token.isPaused) {
+              await discard(key.$1, key.$2, key.$3);
+              token.check();
             }
           } else {
-            if (checkpoints != null && _records.containsKey(key)) {
-              await _changeRecords((records) => records.remove(key));
+            final network =
+                failure is SocketException ||
+                failure is HttpException ||
+                failure is TimeoutException;
+            final unchangedPrefix =
+                previous != null &&
+                prefixReady &&
+                received == previous.received;
+            final retain =
+                (!_closed || checkpoints != null) &&
+                !(!token.isPaused && token.isCancelled) &&
+                (token.isPaused ||
+                    verified ||
+                    checkpointFailed ||
+                    (prefixReady && network && received > 0) ||
+                    unchangedPrefix);
+            if (retain &&
+                target is ResumableDownloadTarget &&
+                current != null) {
+              try {
+                await target.suspend();
+                if (await target.length() != received) {
+                  throw const DownloadException('续传临时文件长度已改变');
+                }
+                if (!prefixReady && previous != null) {
+                  _paused[key] = previous;
+                } else {
+                  if (!hashClosed) {
+                    hash.close();
+                    hashClosed = true;
+                  }
+                  final partial = PausedDownload._(
+                    destination,
+                    received,
+                    current.sizeBytes,
+                    current.contentSha256!,
+                    checkpointHash.snapshot,
+                    target,
+                    prefixAlgorithm: CheckpointDigest.algorithm,
+                    readyToSave: verified,
+                  );
+                  if (verified && !token.isCancelled) {
+                    partial.recoveryError = failure is DownloadStorageException
+                        ? '${failure.message}；文件已接收，可重试保存或另存'
+                        : '文件已接收，但保存失败，可重试保存或另存';
+                  }
+                  _paused[key] = partial;
+                  try {
+                    await _persistPaused(key, partial);
+                  } catch (error) {
+                    partial.recoveryError = error is DownloadStorageException
+                        ? '${error.message}；本次运行仍可继续，请勿退出'
+                        : '下载进度保存失败，本次运行仍可继续，请勿退出';
+                    throw DownloadException(partial.recoveryError!);
+                  }
+                }
+              } catch (_) {
+                // 保存检查点失败时仍保留本次运行内的进度，不能顺手删除旧记录引用的文件。
+                if (!_paused.containsKey(key)) await target.abort();
+                rethrow;
+              }
+            } else {
+              if (checkpoints != null && _records.containsKey(key)) {
+                await _changeRecords((records) => records.remove(key));
+              }
+              await target.abort();
             }
-            await target.abort();
           }
         }
       } finally {
@@ -661,6 +779,11 @@ class FileDownloadService {
         throw const DownloadException('临时文件内容已改变，不能保存，请取消任务后重新下载');
       }
       final path = destination ?? partial.destination;
+      await _checkCapacity(
+        path,
+        path == partial.destination ? 0 : partial.total,
+      );
+      token.check();
       if (path != partial.destination) {
         pending = await targets.create(path);
         final replacement = pending;

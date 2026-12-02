@@ -3,6 +3,8 @@ import 'dart:io';
 
 import '../core/ports/download_checkpoints_store.dart';
 import '../core/transfer/download_checkpoint.dart';
+import '../core/transfer/download_storage_error.dart';
+import '../platform/windows_download_storage.dart';
 
 /// 检查点独立于订阅，最多八项；读取损坏时拒绝覆盖，也不据记录直接删除文件。
 class DownloadCheckpointsJsonStore implements DownloadCheckpointsStore {
@@ -48,7 +50,12 @@ class DownloadCheckpointsJsonStore implements DownloadCheckpointsStore {
   }
 
   @override
-  Future<void> save(List<DownloadCheckpoint> checkpoints) async {
+  Future<void> save(List<DownloadCheckpoint> checkpoints) =>
+      withDownloadStorage(
+        DownloadStorageStage.checkpoint,
+        () => _save(checkpoints),
+      );
+  Future<void> _save(List<DownloadCheckpoint> checkpoints) async {
     _validate(checkpoints);
     final bytes = utf8.encode(
       jsonEncode({

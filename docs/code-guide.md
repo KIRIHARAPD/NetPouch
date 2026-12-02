@@ -23,6 +23,9 @@
 | `core/transfer/file_content_sender.dart` | 按登记 ID、版本和摘要发送，读取边界核对撤销，校验后正常结束响应 |
 | `core/transfer/file_download_service.dart`、`byte_range.dart` | 重读清单、校验前缀、顺序区段与整文件；协调暂停、恢复和提交 |
 | `core/transfer/download_task_queue.dart` | 单运行槽、最多 8 项等待、身份去重、公平调度与等待项撤销 |
+| `core/transfer/download_storage_error.dart` | 磁盘、权限、占用等错误类型及发生阶段，中文提示与诊断码分开 |
+| `core/ports/download_disk_space.dart`、`platform/windows_download_disk_space.dart` | 查询当前用户可用空间，为首次接收、续传及另存检查容量 |
+| `platform/windows_download_storage.dart` | 按 Windows 系统码转换文件操作错误，不依赖本地化字符串 |
 | `core/transfer/download_checkpoint.dart`、`core/ports/download_checkpoints_store.dart`、`storage/download_checkpoints_json_store.dart` | 保存来源身份、内容版本、实际偏移及临时目录引用，隔离检查点模型与 JSON 格式 |
 | `core/ports/download_target.dart`、`platform/local_download_target.dart` | 临时写入和校验后提交，Windows 原子移动且拒绝覆盖已有目标 |
 | `features/workspace/downloads_view_model.dart`、`platform/download_location_picker.dart` | 会话内单任务、用户选定保存路径、实际字节进度、暂停 / 继续 / 取消 |
@@ -54,3 +57,5 @@
 保存重试由 `FileDownloadService.saveCompleted` 单独处理，不访问来源清单或网络。只有整文件及实际磁盘 SHA-256 校验通过才记录 `readyToSave`；v3 检查点新增该字段，v1 / v2 缺失时默认未校验，不以 100% 进度代替校验结果。提交失败保留待保存任务，`DownloadsViewModel.save` 接通重试与另存，来源离线也能操作。另存顺序是读取旧内容、写入新目录临时文件、核验新副本、保存新检查点、发布新引用、清理旧临时文件、提交新目标；写入或记录保存失败保留旧内容。发布后提交失败则保留新引用，重启仍可重试；取消只清理临时内容和记录，已有最终目标始终保留。窄屏保存操作使用换行布局，取消选择器或关闭后迟到的选择不提交文件。
 
 `DownloadsViewModel` 通过 `DownloadTaskQueue` 串行执行下载、选择器和本地保存，最多 1 项运行加 8 项等待；同来源与共享 ID 去重，新任务不能抢过已有等待项。等待项只保存本次请求，选择器轮到时才打开；暂停会移出队列，取消还会清理该任务的已有断点，关闭撤销全部等待项。`AppBootstrap` 将已核验终端资料更新给模型，开始及重试时按 ID 获取当前地址，来源消失不继续使用旧地址。连接 / HTTP 流 / 空闲超时错误最多自动重试两次，默认退避 1 秒、2 秒，沿用保存路径并询问传输服务是否有断点；退避可被暂停、取消和退出立即打断。版本、校验及存储错误不重试；iOS / iPadOS 来源连接中断不自动继续，仍提示保持前台。来源上线或网络重试只更新资料，不自动排入用户暂停及重启恢复的任务。
+
+容量检查通过保存工厂的可选 `DownloadCapacityGuard` 能力执行。Windows 在独立隔离区调用 `GetDiskFreeSpaceEx`，取当前用户可用字节，不取全卷总容量；下载前检查完整大小，续传检查剩余量，另存检查完整副本，同位置提交只需元数据余量，默认额外保留 1 MiB。检查先于创建新临时文件及内容请求，但不预留磁盘空间；实际读写、刷新、检查点和提交失败仍按系统码分类。存储异常继承 `DownloadException`，不会进入网络退避重试。写入或读取故障先关闭句柄，保留已有检查点，核验其前缀后截去未确认尾部；若暂时无法恢复磁盘或权限，只保留记录和中文原因，不删除未知路径。恢复前缀过程中收到取消仍会撤销任务，不能把任务重新留在暂停列表。检查点自身保存失败保留旧记录与运行内进度，并提示当前不能依赖重启恢复最新进度。

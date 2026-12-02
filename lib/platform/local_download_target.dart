@@ -9,16 +9,52 @@ import '../core/ports/download_target.dart';
 import '../core/transfer/download_models.dart';
 import '../core/transfer/download_checkpoint.dart';
 import '../core/transfer/checkpoint_digest.dart';
+import '../core/ports/download_disk_space.dart';
+import '../core/transfer/download_storage_error.dart';
+import 'windows_download_disk_space.dart';
+import 'windows_download_storage.dart';
 
 /// 首版 Windows 接收：同目录临时文件，校验后原子移动且拒绝覆盖任何已有目标。
-class LocalDownloadTargetFactory implements PersistentDownloadTargetFactory {
+class LocalDownloadTargetFactory
+    implements PersistentDownloadTargetFactory, DownloadCapacityGuard {
+  LocalDownloadTargetFactory({
+    DownloadDiskSpace? diskSpace,
+    this.reserveBytes = 1024 * 1024,
+  }) : diskSpace = diskSpace ?? WindowsDownloadDiskSpace() {
+    if (reserveBytes < 0) throw ArgumentError('磁盘保留空间不能为负数');
+  }
+  final DownloadDiskSpace diskSpace;
+  final int reserveBytes;
+
   @override
-  Future<DownloadTarget> create(String destination) async {
+  Future<void> ensureCapacity(String destination, int additionalBytes) =>
+      withDownloadStorage(DownloadStorageStage.capacity, () async {
+        if (additionalBytes < 0) throw ArgumentError('所需新增空间不能为负数');
+        final parent = await File(destination).absolute.parent
+            .resolveSymbolicLinks();
+        if (await diskSpace.availableBytes(parent) <
+            additionalBytes + reserveBytes) {
+          throw DownloadStorageException(
+            DownloadStorageIssue.diskFull,
+            DownloadStorageStage.capacity,
+          );
+        }
+      });
+
+  @override
+  Future<DownloadTarget> create(String destination) => withDownloadStorage(
+    DownloadStorageStage.prepare,
+    () => _create(destination),
+  );
+  Future<DownloadTarget> _create(String destination) async {
     if (!Platform.isWindows) throw const DownloadException('当前平台暂不支持保存下载文件');
     final target = File(destination).absolute;
     if (await FileSystemEntity.type(target.path, followLinks: false) !=
         FileSystemEntityType.notFound) {
-      throw const DownloadException('目标文件已存在，请选择新的文件名');
+      throw DownloadStorageException(
+        DownloadStorageIssue.targetExists,
+        DownloadStorageStage.prepare,
+      );
     }
     final parent = await target.parent.resolveSymbolicLinks();
     final temporaryId = const Uuid().v4();
@@ -37,15 +73,26 @@ class LocalDownloadTargetFactory implements PersistentDownloadTargetFactory {
         parent,
       );
     } catch (_) {
-      final owner = File('${directory.path}/owner');
-      if (await owner.exists()) await owner.delete();
-      await directory.delete();
+      try {
+        final part = File('${directory.path}/content.part');
+        if (await part.exists()) await part.delete();
+        final owner = File('${directory.path}/owner');
+        if (await owner.exists()) await owner.delete();
+        await directory.delete();
+      } catch (_) {
+        // 清理失败不能掩盖最初的容量或权限原因，也不扩大到递归删除。
+      }
       rethrow;
     }
   }
 
   @override
-  Future<PersistentDownloadTarget?> restore(
+  Future<PersistentDownloadTarget?> restore(DownloadCheckpoint checkpoint) =>
+      withDownloadStorage(
+        DownloadStorageStage.read,
+        () => _restore(checkpoint),
+      );
+  Future<PersistentDownloadTarget?> _restore(
     DownloadCheckpoint checkpoint,
   ) async {
     if (!Platform.isWindows) throw const DownloadException('当前平台暂不支持恢复下载');
@@ -139,7 +186,10 @@ class _LocalDownloadTarget implements PersistentDownloadTarget {
   bool committed = false;
 
   @override
-  Future<void> flush() async => writer?.flush();
+  Future<void> flush() => withDownloadStorage(
+    DownloadStorageStage.write,
+    () async => writer?.flush(),
+  );
 
   Future<void> _removeOwnedDirectory() async {
     final owner = File('${directory.path}/owner');
@@ -148,49 +198,79 @@ class _LocalDownloadTarget implements PersistentDownloadTarget {
   }
 
   @override
-  Future<void> suspend() async {
-    final current = writer;
-    if (current == null) return;
-    await current.flush();
-    await current.close();
-    writer = null;
-  }
+  Future<void> suspend() =>
+      withDownloadStorage(DownloadStorageStage.write, () async {
+        final current = writer;
+        if (current == null) return;
+        // 即使刷新失败也关闭句柄，使保存断点或下次恢复仍能处理未确认尾部。
+        Object? failure;
+        StackTrace? trace;
+        try {
+          await current.flush();
+        } catch (error, stack) {
+          failure = error;
+          trace = stack;
+        }
+        try {
+          await current.close();
+        } catch (error, stack) {
+          failure ??= error;
+          trace ??= stack;
+        }
+        writer = null;
+        if (failure != null) Error.throwWithStackTrace(failure, trace!);
+      });
 
   Future<void> _ensureRegular() async {
     if (await FileSystemEntity.type(temporary.path, followLinks: false) !=
         FileSystemEntityType.file) {
-      throw const DownloadException('续传临时文件不存在或已被替换');
+      throw DownloadStorageException(
+        DownloadStorageIssue.pathUnavailable,
+        DownloadStorageStage.read,
+      );
     }
   }
 
   @override
-  Future<int> length() async {
-    await _ensureRegular();
-    return temporary.length();
-  }
+  Future<int> length() =>
+      withDownloadStorage(DownloadStorageStage.read, () async {
+        await _ensureRegular();
+        return temporary.length();
+      });
 
   @override
   Stream<List<int>> readPartial() async* {
-    await _ensureRegular();
-    yield* temporary.openRead();
-  }
-
-  @override
-  Future<void> reopen(int expectedLength) async {
-    // 追加模式不截断前缀；打开前后都检查长度，版本及前缀摘要由传输服务验证。
-    if (await length() != expectedLength) {
-      throw const DownloadException('续传临时文件长度已改变');
-    }
-    writer = await temporary.open(mode: FileMode.writeOnlyAppend);
-    if (await writer!.length() != expectedLength) {
-      await writer!.close();
-      writer = null;
-      throw const DownloadException('续传临时文件长度已改变');
+    try {
+      await _ensureRegular();
+      yield* temporary.openRead();
+    } on FileSystemException catch (error) {
+      throw windowsDownloadError(
+        error.osError?.errorCode ?? 0,
+        DownloadStorageStage.read,
+      );
     }
   }
 
   @override
-  Future<void> write(List<int> bytes) async => (await writer!.writeFrom(bytes));
+  Future<void> reopen(int expectedLength) =>
+      withDownloadStorage(DownloadStorageStage.write, () async {
+        // 追加模式不截断前缀；打开前后都检查长度，版本及前缀摘要由传输服务验证。
+        if (await length() != expectedLength) {
+          throw const DownloadException('续传临时文件长度已改变');
+        }
+        writer = await temporary.open(mode: FileMode.writeOnlyAppend);
+        if (await writer!.length() != expectedLength) {
+          await writer!.close();
+          writer = null;
+          throw const DownloadException('续传临时文件长度已改变');
+        }
+      });
+
+  @override
+  Future<void> write(List<int> bytes) =>
+      withDownloadStorage(DownloadStorageStage.write, () async {
+        await writer!.writeFrom(bytes);
+      });
 
   String _nativePath(String path) {
     final normalized = path.replaceAll('/', '\\');
@@ -214,7 +294,9 @@ class _LocalDownloadTarget implements PersistentDownloadTarget {
         const win32.MOVE_FILE_FLAGS(0),
       ),
     );
-    if (!moved.value) throw const DownloadException('无法保存文件，目标可能已存在或没有写入权限');
+    if (!moved.value) {
+      throw windowsDownloadError(moved.error.code, DownloadStorageStage.commit);
+    }
     committed = true;
     // 目标已经提交成功，空目录清理失败不能把成功文件误报为下载失败。
     try {
@@ -223,11 +305,12 @@ class _LocalDownloadTarget implements PersistentDownloadTarget {
   }
 
   @override
-  Future<void> abort() async {
-    await writer?.close();
-    writer = null;
-    if (!committed && await temporary.exists()) await temporary.delete();
-    // 只删除本次创建的空临时目录，不递归删除用户选定的目录。
-    await _removeOwnedDirectory();
-  }
+  Future<void> abort() =>
+      withDownloadStorage(DownloadStorageStage.cleanup, () async {
+        await writer?.close();
+        writer = null;
+        if (!committed && await temporary.exists()) await temporary.delete();
+        // 只删除本次创建的空临时目录，不递归删除用户选定的目录。
+        await _removeOwnedDirectory();
+      });
 }

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:netpouch/core/transfer/download_checkpoint.dart';
+import 'package:netpouch/core/transfer/download_storage_error.dart';
 import 'package:netpouch/storage/download_checkpoints_json_store.dart';
 
 import '../core/transfer/file_download_test.dart'
@@ -142,7 +143,16 @@ void main() {
     final before = await store.file.readAsString();
     final blockingDirectory = await Directory('${store.file.path}.tmp')
         .create();
-    await expectLater(store.save([]), throwsA(isA<FileSystemException>()));
+    await expectLater(
+      store.save([]),
+      throwsA(
+        isA<DownloadStorageException>().having(
+          (e) => e.stage,
+          '错误阶段',
+          DownloadStorageStage.checkpoint,
+        ),
+      ),
+    );
     expect(await store.file.readAsString(), before);
     await blockingDirectory.delete();
     await store.save([]);
