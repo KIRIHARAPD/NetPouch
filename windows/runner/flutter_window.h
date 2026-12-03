@@ -34,6 +34,7 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   // 通道和托盘必须先于引擎销毁，托盘退出请求由 Dart 完成业务清理后回复。
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> desktop_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> notification_channel_;
   std::unique_ptr<DesktopTray> desktop_tray_;
   std::unique_ptr<SingleInstance> single_instance_;
   bool first_frame_ready_ = false;

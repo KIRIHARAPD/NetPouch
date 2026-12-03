@@ -37,6 +37,40 @@ bool FlutterWindow::OnCreate() {
   single_instance_ = std::make_unique<SingleInstance>(GetHandle(), [this]() {
     ShowRequestedWindow();
   });
+  notification_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "netpouch/notifications",
+      &flutter::StandardMethodCodec::GetInstance());
+  desktop_tray_->SetNotificationCallbacks([this](const std::string& id, bool clicked) {
+    notification_channel_->InvokeMethod("finished", std::make_unique<flutter::EncodableValue>(
+        flutter::EncodableMap{{flutter::EncodableValue("id"), flutter::EncodableValue(id)},
+                             {flutter::EncodableValue("clicked"), flutter::EncodableValue(clicked)}}));
+  }, [this]() { notification_channel_->InvokeMethod("unavailable", nullptr); });
+  notification_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    if (call.method_name() == "initialize") {
+      result->Success(flutter::EncodableValue(desktop_tray_->ready()));
+    } else if (call.method_name() == "clear") {
+      desktop_tray_->ClearNotification(); result->Success();
+    } else if (call.method_name() == "show") {
+      const auto* map = call.arguments() ? std::get_if<flutter::EncodableMap>(call.arguments()) : nullptr;
+      auto text = [&](const char* key) -> std::optional<std::string> {
+        if (!map) return std::nullopt;
+        const auto found = map->find(flutter::EncodableValue(key));
+        if (found == map->end()) return std::nullopt;
+        const auto* value = std::get_if<std::string>(&found->second);
+        if (!value || value->size() > 4096 || value->find('\0') != std::string::npos) return std::nullopt;
+        return *value;
+      };
+      const auto id = text("id"), title = text("title"), body = text("body");
+      if (!id || !title || !body) { result->Error("notice_invalid", "通知参数无效"); return; }
+      auto wide = [](const std::string& value) {
+        const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
+        std::wstring converted(size, L'\0');
+        if (size > 0) MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), converted.data(), size);
+        return converted;
+      };
+      result->Success(flutter::EncodableValue(desktop_tray_->NotifyTransfer(*id, wide(*title), wide(*body))));
+    } else result->NotImplemented();
+  });
   desktop_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
     if (call.method_name() == "claimInstance") {
       const auto* path = call.arguments() ? std::get_if<std::string>(call.arguments()) : nullptr;
@@ -87,6 +121,7 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   desktop_tray_ = nullptr;
+  notification_channel_ = nullptr;
   desktop_channel_ = nullptr;
   single_instance_ = nullptr;
   if (flutter_controller_) {

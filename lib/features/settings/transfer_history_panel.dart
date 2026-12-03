@@ -7,8 +7,15 @@ import 'transfer_history_view_model.dart';
 
 /// 紧凑历史列表只构建当前页；详情按需展开，窄屏下工具栏和字段自然换行。
 class TransferHistoryPanel extends StatefulWidget {
-  const TransferHistoryPanel({required this.repository, super.key});
+  const TransferHistoryPanel({
+    required this.repository,
+    this.recordId,
+    this.selection = 0,
+    super.key,
+  });
   final TransferHistoryRepository repository;
+  final String? recordId;
+  final int selection;
   @override
   State<TransferHistoryPanel> createState() => _TransferHistoryPanelState();
 }
@@ -17,10 +24,29 @@ class _TransferHistoryPanelState extends State<TransferHistoryPanel> {
   late TransferHistoryViewModel _model;
   String? _expanded;
   bool _confirming = false;
+  final _targetKey = GlobalKey();
+  bool _missing = false;
+  void _reveal() {
+    final id = widget.recordId;
+    if (id == null || widget.selection == 0) return;
+    _missing = !_model.reveal(id);
+    _expanded = id;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final target = _targetKey.currentContext;
+      if (mounted && target != null) {
+        Scrollable.ensureVisible(
+          target,
+          duration: const Duration(milliseconds: 200),
+        );
+      }
+    });
+  }
+
   @override
   void initState() {
     super.initState();
     _model = TransferHistoryViewModel(widget.repository);
+    _reveal();
   }
 
   @override
@@ -30,6 +56,10 @@ class _TransferHistoryPanelState extends State<TransferHistoryPanel> {
       _model.dispose();
       _model = TransferHistoryViewModel(widget.repository);
       _expanded = null;
+    }
+    if (oldWidget.selection != widget.selection ||
+        oldWidget.repository != widget.repository) {
+      _reveal();
     }
   }
 
@@ -159,6 +189,7 @@ class _TransferHistoryPanelState extends State<TransferHistoryPanel> {
                   const SizedBox(height: 8),
                   Text(_model.error!),
                 ],
+                if (_missing) Text('该传输记录已清理', key: _targetKey),
                 if (widget.repository.canWrite &&
                     widget.repository.hasUnsavedChanges)
                   TextButton(
@@ -184,7 +215,9 @@ class _TransferHistoryPanelState extends State<TransferHistoryPanel> {
           else
             for (final record in _model.visible) ...[
               InkWell(
-                key: ValueKey(record.id),
+                key: widget.recordId == record.id && widget.selection > 0
+                    ? _targetKey
+                    : ValueKey(record.id),
                 onTap: () => setState(
                   () => _expanded = _expanded == record.id ? null : record.id,
                 ),

@@ -11,6 +11,7 @@ import '../features/settings/settings_page.dart';
 import '../features/workspace/workspace_page.dart';
 import '../features/workspace/downloads_view_model.dart';
 import 'app_theme.dart';
+import 'transfer_notifications.dart';
 
 enum AppNetworkStatus {
   localMode,
@@ -85,6 +86,7 @@ class AppShell extends StatefulWidget {
     this.onExit,
     this.exiting = false,
     this.desktopWarning,
+    this.notifications,
     this.networkStatus = AppNetworkStatus.localMode,
     this.verifiedPeers = const [],
     this.onRetryNetwork,
@@ -105,6 +107,7 @@ class AppShell extends StatefulWidget {
   final Future<void> Function()? onExit;
   final bool exiting;
   final String? desktopWarning;
+  final TransferNotifications? notifications;
   final TerminalIdentityRepository terminalRepository;
   final SubscriptionsRepository? subscriptionsRepository;
   final AppNetworkStatus networkStatus;
@@ -126,6 +129,45 @@ class _AppShellState extends State<AppShell> {
   final _workspaceKey = GlobalKey();
   final _settingsKey = GlobalKey();
   int _selectedIndex = 0;
+  int _handledNotice = 0;
+  String? _historyRecord;
+  void _noticeChanged() {
+    if (!mounted) return;
+    setState(_consumeNotice);
+  }
+
+  void _consumeNotice() {
+    final notices = widget.notifications;
+    if (notices != null && notices.selection != _handledNotice) {
+      _handledNotice = notices.selection;
+      _historyRecord = notices.selectedRecordId;
+      _selectedIndex = 1;
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.notifications?.addListener(_noticeChanged);
+    _consumeNotice();
+  }
+
+  @override
+  void didUpdateWidget(covariant AppShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.notifications != widget.notifications) {
+      oldWidget.notifications?.removeListener(_noticeChanged);
+      widget.notifications?.addListener(_noticeChanged);
+      _handledNotice = 0;
+      _consumeNotice();
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.notifications?.removeListener(_noticeChanged);
+    super.dispose();
+  }
 
   void _selectPage(int index) => setState(() => _selectedIndex = index);
 
@@ -158,6 +200,9 @@ class _AppShellState extends State<AppShell> {
               isActive: _selectedIndex == 0,
             ),
             SettingsPage(
+              notifications: widget.notifications,
+              historyRecordId: _historyRecord,
+              historySelection: _handledNotice,
               onExit: widget.onExit,
               exiting: widget.exiting,
               desktopWarning: widget.desktopWarning,

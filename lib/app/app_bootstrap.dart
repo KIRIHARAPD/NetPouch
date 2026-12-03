@@ -32,6 +32,11 @@ import 'network_preparation.dart';
 import '../core/ports/desktop_host.dart';
 import '../platform/windows_desktop_host.dart';
 import 'desktop_lifecycle.dart';
+import '../core/ports/notification_host.dart';
+import '../platform/windows_notification_host.dart';
+import '../storage/notification_settings_json_store.dart';
+import '../features/settings/notification_settings.dart';
+import 'transfer_notifications.dart';
 
 /// 一次应用会话持有的资源；重试网络复用身份和清单，只替换运行时。
 typedef AppSession = ({
@@ -39,6 +44,7 @@ typedef AppSession = ({
   SubscriptionsRepository subscriptions,
   DownloadsViewModel downloads,
   TransferHistoryRepository history,
+  TransferNotifications notifications,
   TerminalIdentityRepository terminal,
   AppRuntime runtime,
   NetworkPreparationResult networkPreparation,
@@ -55,6 +61,7 @@ class AppBootstrap extends StatefulWidget {
     this.createPublisher,
     this.createDiscovery,
     this.desktopHost,
+    this.notificationHost,
   });
 
   final NetworkPreparation? networkPreparation;
@@ -63,6 +70,7 @@ class AppBootstrap extends StatefulWidget {
   createPublisher;
   final PeerDiscovery? Function(NetworkPreparationResult)? createDiscovery;
   final DesktopHost? desktopHost;
+  final NotificationHost? notificationHost;
 
   @override
   State<AppBootstrap> createState() => _AppBootstrapState();
@@ -119,6 +127,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
           /* 启动失败由恢复流程清理已获得的资源。 */
         }
         final session = _activeSession;
+        await session?.notifications.close();
         if (session != null) await _closeSession(session);
       }()).catchError((Object error, StackTrace stack) {
         _shutdownTask = null;
@@ -163,6 +172,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
     SharedFilesRepository? repository;
     DownloadsViewModel? downloads;
     TransferHistoryRepository? history;
+    TransferNotifications? notifications;
     AppRuntime? runtime;
     try {
       await _desktop?.initialize();
@@ -214,6 +224,19 @@ class _AppBootstrapState extends State<AppBootstrap> {
         updates: updates,
       );
       await downloadService.restore();
+      final preferences = NotificationSettings(
+        NotificationSettingsJsonStore(
+          File('${store.file.parent.path}/notification_settings.json'),
+        ),
+      );
+      await preferences.restore();
+      final transferNotifications = TransferNotifications(
+        history: transferHistory,
+        settings: preferences,
+        host: widget.notificationHost ?? WindowsNotificationHost(),
+      );
+      notifications = transferNotifications;
+      await transferNotifications.start();
       if (!mounted || _exiting) {
         throw StateError('应用在启动过程中已关闭');
       }
@@ -238,6 +261,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
         subscriptions: subscriptions,
         downloads: downloads,
         history: transferHistory,
+        notifications: transferNotifications,
         terminal: terminal,
         runtime: runtime,
         networkPreparation: networkPreparation,
@@ -247,6 +271,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
       return session;
     } catch (_) {
       try {
+        await notifications?.close();
         await runtime?.close();
       } finally {
         try {
@@ -278,6 +303,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
   /// 等待进行中的网络替换清理完毕，最后释放跨运行时共用的身份锁。
   Future<void> _closeSession(AppSession session) async {
     try {
+      await session.notifications.close();
       // 重试检查退出标记并清理新运行时后，才能释放共享的身份仓库。
       await _networkRetry;
       await (_activeSession ?? session).runtime.close();
@@ -424,6 +450,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
         subscriptions: session.subscriptions,
         downloads: session.downloads,
         history: session.history,
+        notifications: session.notifications,
         terminal: session.terminal,
         runtime: replacement,
         networkPreparation: preparation,
@@ -534,6 +561,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
                 subscriptionsRepository: session.subscriptions,
                 downloads: session.downloads,
                 history: session.history,
+                notifications: session.notifications,
                 onExit: _desktop?.requestExit,
                 exiting: _desktop?.exiting ?? false,
                 desktopWarning:

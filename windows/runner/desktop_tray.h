@@ -5,6 +5,7 @@
 #include <shellapi.h>
 #include <functional>
 #include <optional>
+#include <string>
 
 // 托盘只负责窗口和菜单，不拥有网络或文件资源；退出必须先通知 Dart 清理。
 class DesktopTray {
@@ -18,6 +19,11 @@ class DesktopTray {
   bool CompleteExit();
   void CancelExit();
   void RequestExit();
+  void SetNotificationCallbacks(std::function<void(const std::string&, bool)> finished,
+                                std::function<void()> unavailable,
+                                std::function<bool()> background = {});
+  std::string NotifyTransfer(const std::string& id, const std::wstring& title, const std::wstring& body);
+  void ClearNotification();
   std::optional<LRESULT> HandleMessage(UINT message, WPARAM wparam, LPARAM lparam);
   bool ready() const { return ready_; }
 
@@ -38,6 +44,12 @@ class DesktopTray {
   bool ready_ = false;
   bool exit_pending_ = false;
   bool exit_ready_ = false;
+  std::string notice_id_;
+  bool notice_cancelled_ = false;
+  bool notice_broken_ = false;
+  std::function<void(const std::string&, bool)> notice_finished_;
+  std::function<void()> notice_unavailable_;
+  std::function<bool()> background_;
 };
 
 #endif

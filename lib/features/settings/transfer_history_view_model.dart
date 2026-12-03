@@ -73,6 +73,16 @@ class TransferHistoryViewModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 通知定位用独立记录 ID，先清除方向筛选，再找到对应页；不按文件名猜测。
+  bool reveal(String id) {
+    filter = HistoryFilter.all;
+    _refresh();
+    final index = _filtered.indexWhere((r) => r.id == id);
+    page = index < 0 ? 0 : index ~/ pageSize;
+    notifyListeners();
+    return index >= 0;
+  }
+
   Future<void> clear(Set<String> confirmedIds) async {
     if (busy || _disposed) return;
     busy = true;

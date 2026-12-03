@@ -2,6 +2,16 @@
 
 手写代码中的中文注释说明职责、关键步骤和限制。后续新增代码遵循同一约定；Flutter 和插件生成文件保持原样。
 
+通知阅读顺序：`NotificationSettings → TransferNotifications → WindowsNotificationHost → DesktopTray.NotifyTransfer`。通知开关独立保存到 `notification_settings.json`（v1、最多 1 KiB），默认关闭；写入成功才改变开关，损坏或未知版本保持关闭和只读，不覆盖原文件。保存期间暂停提示并请求撤回当前通知；正常退出等待已接纳的设置写入。
+
+调度只观察本会话历史的真实变化，不回放启动恢复或关闭开关期间的记录。接收仅在最终保存后提示，内部接收副本及单次数据接收不冒充完成；提供方使用“文件数据已发送”或“文件区段已发送”，不声称对方已保存。失败 / 暂停延后 3 秒判断，重试活动、取消及已校验副本会撤销旧提示，当前最后动作仍失败时才发送；接收成功不能掩盖之后的保存失败。全局间隔 30 秒，同任务同类结果 5 分钟去重，最多 16 项延后判断、256 项去重索引，不堆积通知队列。短时间额外提示可能省略，传输历史仍是结果依据；历史损坏或满额而未记录的新任务不生成可定位通知。
+
+原生端复用 [Shell_NotifyIcon](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyiconw) 的托盘系统通知，后台判断在原生提交时执行，使用实时提示及安静时段标记。接口接纳不保证用户可见，显示仍受 Windows 设置影响。依据 [通知区数据结构](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ns-shellapi-notifyicondataw) 限制标题和正文长度，截断不留下半个 UTF-16 代理对；正文只包含文件名，不包含完整路径。
+
+托盘终止回调不含独立通知 ID，因此原生端同时只保留一条活动通知，结束前不替换任务。撤回保留旧 ID 直至终止回调，忽略迟到点击；缺少回调时宁可保持繁忙，也不把旧点击对应到新任务。Explorer 重建时如果仍有活动通知，本会话停止通知，重启程序后恢复。它是运行中应用的系统提示，不承诺通知中心长期保留或关闭后的冷启动激活。
+
+点击通知先恢复窗口，再按本机记录 ID 切换设置、清除方向筛选、定位分页并展开详情；已清理记录显示明确提示，不按文件名猜测或自动打开文件。应用会话持有设置与调度，重试网络复用同一实例；退出先停止调度、撤回提示，再关闭传输和历史。通知接口不可用或失败不改变真实传输结果，设置中显示中文状态。
+
 单实例阅读顺序：`AppBootstrap._restoreSession → WindowsDesktopHost.claimInstance → SingleInstance.Claim → FlutterWindow.ShowRequestedWindow`。取得实际数据目录后，先由原生协调窗口所有权，再获取身份文件锁并恢复业务数据。发现已有实例时仅激活它，当前进程不读取身份、创建托盘或启动 HTTP；首帧显示由启动决定控制，成功转交不闪现第二个窗口或数据错误页。读取目录失败等错误仍会主动显示窗口。
 
 `SingleInstance` 按当前用户 SID、会话内 `Local` 命名空间、本机卷 GUID 和目录文件 ID 识别同一数据目录；保留目录句柄避免所有者存活期间 ID 被回收。命名互斥体实际处于可获取或已遗弃状态才接管，不凭对象已存在就判断仍有活动实例。窗口属性用于查找对应实例，注册消息只发送激活命令，不传文件路径；等待最长 5 秒，正在退出、尚未发布窗口或无响应均可重试，不强行解除身份锁。退出先标记关闭，直到原生窗口销毁才释放协调所有权。
@@ -31,6 +41,10 @@ Windows 托盘阅读顺序：`windows/runner/desktop_tray → flutter_window →
 | `lib/main.dart`、`app/app.dart` | 启动 Flutter，设置应用主题和启动页 |
 | `app/app_bootstrap.dart` | 获取身份锁、恢复本机清单、准备网络、创建运行时，处理重试和退出 |
 | `app/app_runtime.dart` | 持有 HTTP、发布器、发现器及发现记录管理器，统一管理生命周期 |
+| `app/transfer_notifications.dart` | 根据真实历史结果调度通知、抑制重试和重复事件、处理点击定位 |
+| `core/ports/notification_host.dart`、`platform/windows_notification_host.dart` | 通知端口及独立 Windows 通道，不把发送失败变成传输失败 |
+| `features/settings/notification_settings.dart`、`notification_settings_panel.dart` | 持久开关、保存错误和紧凑设置控件 |
+| `storage/notification_settings_json_store.dart` | 有界 JSON 存储，默认关闭、损坏保护和原子替换 |
 | `app/desktop_lifecycle.dart`、`core/ports/desktop_host.dart` | 合并显式退出，等待业务清理，隔离桌面外壳接口 |
 | `platform/windows_desktop_host.dart` | Windows 方法通道适配，接收托盘退出与可用性变化 |
 | `windows/runner/desktop_tray.*` | 原生托盘、中文菜单、窗口隐藏 / 恢复、Explorer 重建与最终销毁 |
