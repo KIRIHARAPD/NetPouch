@@ -34,8 +34,31 @@ bool FlutterWindow::OnCreate() {
       LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON)), [this]() {
         desktop_channel_->InvokeMethod("requestExit", nullptr);
       });
+  single_instance_ = std::make_unique<SingleInstance>(GetHandle(), [this]() {
+    ShowRequestedWindow();
+  });
   desktop_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
-    if (call.method_name() == "initialize") {
+    if (call.method_name() == "claimInstance") {
+      const auto* path = call.arguments() ? std::get_if<std::string>(call.arguments()) : nullptr;
+      if (!path || path->empty() || path->size() > 131072 || path->find('\0') != std::string::npos) {
+        result->Error("instance_path", "应用数据目录无效"); return;
+      }
+      const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path->data(), static_cast<int>(path->size()), nullptr, 0);
+      if (size <= 0) { result->Error("instance_path", "应用数据目录无效"); return; }
+      std::wstring directory(size, L'\0');
+      MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path->data(), static_cast<int>(path->size()), directory.data(), size);
+      const auto claim = single_instance_->Claim(directory);
+      if (claim == InstanceClaim::primary || claim == InstanceClaim::activated) {
+        result->Success(flutter::EncodableValue(claim == InstanceClaim::primary));
+      } else {
+        result->Error(claim == InstanceClaim::busy ? "instance_busy" : "instance_failed",
+            "已有实例尚未就绪、正在退出或未响应，请稍后重试");
+      }
+    } else if (call.method_name() == "showWindow") {
+      ShowRequestedWindow(); result->Success();
+    } else if (call.method_name() == "beginExit") {
+      single_instance_->BeginClosing(); result->Success();
+    } else if (call.method_name() == "initialize") {
       result->Success(flutter::EncodableValue(desktop_tray_->Initialize()));
     } else if (call.method_name() == "completeExit") {
       if (desktop_tray_->CompleteExit()) result->Success();
@@ -50,7 +73,8 @@ bool FlutterWindow::OnCreate() {
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+    first_frame_ready_ = true;
+    if (show_requested_) ShowRequestedWindow();
   });
 
   // Flutter can complete the first frame before the "show window" callback is
@@ -64,6 +88,7 @@ bool FlutterWindow::OnCreate() {
 void FlutterWindow::OnDestroy() {
   desktop_tray_ = nullptr;
   desktop_channel_ = nullptr;
+  single_instance_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -71,10 +96,21 @@ void FlutterWindow::OnDestroy() {
   Win32Window::OnDestroy();
 }
 
+void FlutterWindow::ShowRequestedWindow() {
+  show_requested_ = true;
+  if (!first_frame_ready_) return;
+  if (desktop_tray_) desktop_tray_->Show();
+  else Show();
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (single_instance_) {
+    const auto result = single_instance_->HandleMessage(message);
+    if (result) return *result;
+  }
   // 先处理关闭隐藏，不能把普通关闭交给 Flutter 当成退出请求。
   if (desktop_tray_) {
     const bool was_ready = desktop_tray_->ready();

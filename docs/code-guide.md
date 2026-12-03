@@ -2,6 +2,12 @@
 
 手写代码中的中文注释说明职责、关键步骤和限制。后续新增代码遵循同一约定；Flutter 和插件生成文件保持原样。
 
+单实例阅读顺序：`AppBootstrap._restoreSession → WindowsDesktopHost.claimInstance → SingleInstance.Claim → FlutterWindow.ShowRequestedWindow`。取得实际数据目录后，先由原生协调窗口所有权，再获取身份文件锁并恢复业务数据。发现已有实例时仅激活它，当前进程不读取身份、创建托盘或启动 HTTP；首帧显示由启动决定控制，成功转交不闪现第二个窗口或数据错误页。读取目录失败等错误仍会主动显示窗口。
+
+`SingleInstance` 按当前用户 SID、会话内 `Local` 命名空间、本机卷 GUID 和目录文件 ID 识别同一数据目录；保留目录句柄避免所有者存活期间 ID 被回收。命名互斥体实际处于可获取或已遗弃状态才接管，不凭对象已存在就判断仍有活动实例。窗口属性用于查找对应实例，注册消息只发送激活命令，不传文件路径；等待最长 5 秒，正在退出、尚未发布窗口或无响应均可重试，不强行解除身份锁。退出先标记关闭，直到原生窗口销毁才释放协调所有权。
+
+参考 [Windows 互斥体](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createmutexw)、[目录文件 ID](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info) 与 [有界消息发送](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw)。本机卷及目录标识不可读取时显示错误，不猜测对应关系；网络重定向应用数据目录和特殊文件系统未验证。缺少新方法的旧 runner 保留身份锁回退，升级后需完整退出并重启新程序，不能靠热重载更新原生逻辑。此处的目录协调不代表 5.6 的源文件身份与替换竞态已经解决。
+
 Windows 托盘阅读顺序：`windows/runner/desktop_tray → flutter_window → WindowsDesktopHost → DesktopLifecycle → AppBootstrap._shutdown`。原生层管理通知区图标、显示 / 隐藏和菜单，通道只传递退出及托盘可用性；Dart 合并重复退出，等待会话收束后回复 `completeExit`，原生层再投递销毁窗口消息。普通关闭仅在托盘可用时隐藏，保持同一 Flutter 引擎、HTTP 和下载服务；托盘失败则保留正常关闭行为，Explorer 重建失败时主动显示窗口。
 
 设置页和托盘的“退出程序”共用清理入口。启动中退出先等待恢复流程清理，网络重试中退出等待替换流程停止；随后按现有顺序等待运行时、下载 / 更新任务、历史、订阅、共享清单及身份锁。清理开始后只显示退出页，失败显示中文提示并允许重试，不返回已关闭的业务模型；原生退出命令失败时复用已完成的业务清理。清理成功前不销毁窗口，页面销毁不取消已经接纳的退出。系统强杀、注销、休眠及恢复归 8.4，本增量不承诺处理这些系统事件。
@@ -28,6 +34,7 @@ Windows 托盘阅读顺序：`windows/runner/desktop_tray → flutter_window →
 | `app/desktop_lifecycle.dart`、`core/ports/desktop_host.dart` | 合并显式退出，等待业务清理，隔离桌面外壳接口 |
 | `platform/windows_desktop_host.dart` | Windows 方法通道适配，接收托盘退出与可用性变化 |
 | `windows/runner/desktop_tray.*` | 原生托盘、中文菜单、窗口隐藏 / 恢复、Explorer 重建与最终销毁 |
+| `windows/runner/single_instance.*` | 数据目录所有权、已有窗口激活、关闭状态及遗弃互斥体恢复 |
 | `core/discovery/` | 核验候选地址，隔离旧结果，按终端 ID 合并多条服务记录 |
 | `features/workspace/terminal_selection_view_model.dart` | 保存终端选择，处理改名、换址及记录消失后的回退 |
 | `features/workspace/remote_files_view_model.dart` | 加载选中终端的共享清单，隔离快速切换和地址变化后的迟到响应 |

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -32,6 +33,37 @@ void main() {
       ),
     ),
   );
+  testWidgets('托盘不可用的系统关闭也先标记退出，失败时保留重试窗口而不重复关闭资源', (tester) async {
+    final directory = (await tester.runAsync(
+      () => Directory.systemTemp.createTemp('netpouch-system-exit-'),
+    ))!;
+    final host = DesktopHostStub()
+      ..available = false
+      ..failExit = true;
+    try {
+      await mount(tester, directory, host);
+      await finish(tester, sessionFuture(tester));
+      await tester.pumpAndSettle();
+      final response = await finish(
+        tester,
+        tester.binding.handleRequestAppExit(),
+      );
+      await tester.pumpAndSettle();
+      expect(response, AppExitResponse.cancel);
+      expect(host.closing, 1);
+      expect(find.text('无法退出程序，请重试'), findsOneWidget);
+      expect(find.byType(AppShell), findsNothing);
+      host.failExit = false;
+      await tester.tap(find.text('重试退出'));
+      await finish(tester, host.exit!());
+      expect(host.completed, 1);
+      expect(host.closing, 1);
+    } finally {
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(() => directory.delete(recursive: true));
+    }
+  });
+
   testWidgets('设置页显式退出等待服务和历史关闭及身份锁释放，重复请求只退出一次', (tester) async {
     final directory = (await tester.runAsync(
       () => Directory.systemTemp.createTemp('netpouch-desktop-exit-'),

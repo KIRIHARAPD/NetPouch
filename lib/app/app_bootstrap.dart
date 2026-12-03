@@ -90,10 +90,14 @@ class _AppBootstrapState extends State<AppBootstrap> {
     if (host != null) {
       _desktop = DesktopLifecycle(host, shutdown: _shutdown);
       _desktop!.addListener(_desktopChanged);
-      unawaited(_desktop!.initialize());
     }
     _lifecycleListener = AppLifecycleListener(
       onExitRequested: () async {
+        if (_desktop != null) {
+          // Windows 的最终销毁由外壳统一处理，失败时保留可重试窗口。
+          await _desktop!.requestExit();
+          return AppExitResponse.cancel;
+        }
         await _shutdown();
         return AppExitResponse.exit;
       },
@@ -108,6 +112,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
   Future<void> _shutdown() => _shutdownTask ??=
       (() async {
         _exiting = true;
+        await _desktop?.host.beginExit();
         try {
           await _session;
         } catch (_) {
@@ -122,8 +127,34 @@ class _AppBootstrapState extends State<AppBootstrap> {
 
   /// 先获取身份锁再读取身份；任何中途失败都释放已获得的资源。
   Future<AppSession> _restore() async {
+    try {
+      return await _restoreSession();
+    } catch (error) {
+      // 失败画面也必须可达；成功转交已有窗口时当前窗口保持隐藏并退出。
+      if (error is! ExistingInstanceActivated) {
+        try {
+          await _desktop?.host.showWindow();
+        } catch (_) {}
+      }
+      rethrow;
+    }
+  }
+
+  Future<AppSession> _restoreSession() async {
     final store =
         await (widget.openSharedFilesStore ?? SharedFilesJsonStore.open)();
+    await store.file.parent.create(recursive: true);
+    if (_desktop != null &&
+        !await _desktop!.host.claimInstance(store.file.parent.absolute.path)) {
+      _exiting = true;
+      try {
+        await _desktop!.host.completeExit();
+      } catch (_) {
+        _exiting = false;
+        throw const DesktopInstanceException('已激活已有实例，但无法关闭当前窗口，请关闭后重试');
+      }
+      throw ExistingInstanceActivated();
+    }
     final identityStore = await TerminalIdentityFileStore.open(
       store.file.parent,
     );
@@ -134,6 +165,8 @@ class _AppBootstrapState extends State<AppBootstrap> {
     TransferHistoryRepository? history;
     AppRuntime? runtime;
     try {
+      await _desktop?.initialize();
+      await _desktop?.host.showWindow();
       repository = SharedFilesRepository(store: store);
       await repository.restore();
       subscriptions = SubscriptionsRepository(
@@ -484,6 +517,10 @@ class _AppBootstrapState extends State<AppBootstrap> {
     return FutureBuilder<AppSession>(
       future: _session,
       builder: (context, snapshot) {
+        if (snapshot.error is ExistingInstanceActivated) {
+          // 成功转交是正常结束，不闪现“无法读取数据”的错误画面。
+          return const SizedBox.shrink();
+        }
         if (snapshot.hasData) {
           final session = _activeSession ?? snapshot.requireData;
           return StreamBuilder<PeerRegistrySnapshot>(
@@ -554,7 +591,10 @@ class _AppBootstrapState extends State<AppBootstrap> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
-                        snapshot.error is AppAlreadyRunningException
+                        snapshot.error is DesktopInstanceException
+                            ? (snapshot.error as DesktopInstanceException)
+                                  .message
+                            : snapshot.error is AppAlreadyRunningException
                             ? 'NetPouch 已在运行'
                             : snapshot.error is SocketException
                             ? '无法启动本机服务'

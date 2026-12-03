@@ -10,6 +10,7 @@
 
 #include "win32_window.h"
 #include "desktop_tray.h"
+#include "single_instance.h"
 
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window {
@@ -34,6 +35,10 @@ class FlutterWindow : public Win32Window {
   // 通道和托盘必须先于引擎销毁，托盘退出请求由 Dart 完成业务清理后回复。
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> desktop_channel_;
   std::unique_ptr<DesktopTray> desktop_tray_;
+  std::unique_ptr<SingleInstance> single_instance_;
+  bool first_frame_ready_ = false;
+  bool show_requested_ = false;
+  void ShowRequestedWindow();
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

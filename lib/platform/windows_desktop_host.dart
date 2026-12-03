@@ -9,6 +9,47 @@ class WindowsDesktopHost implements DesktopHost {
   final MethodChannel _channel;
   bool _disposed = false;
   @override
+  Future<bool> claimInstance(String directory) async {
+    try {
+      final primary = await _channel.invokeMethod<Object?>(
+        'claimInstance',
+        directory,
+      );
+      if (primary is! bool) {
+        throw const DesktopInstanceException('无法确认已有实例状态，请重试');
+      }
+      return primary;
+    } on MissingPluginException {
+      // 旧 runner 或测试环境没有协调方法时，保留原有身份文件锁，绝不跳过数据保护。
+      return true;
+    } on PlatformException catch (error) {
+      throw DesktopInstanceException(
+        error.code == 'instance_busy'
+            ? '已有 NetPouch 尚未就绪、正在退出或未响应，请稍后重试'
+            : '无法建立单实例协调，请检查应用数据目录后重试',
+      );
+    }
+  }
+
+  @override
+  Future<void> showWindow() async {
+    try {
+      await _channel.invokeMethod<void>('showWindow');
+    } on MissingPluginException {
+      /* 旧 runner 已自行显示首帧。 */
+    }
+  }
+
+  @override
+  Future<void> beginExit() async {
+    try {
+      await _channel.invokeMethod<void>('beginExit');
+    } on MissingPluginException {
+      /* 旧 runner 仍使用既有身份锁。 */
+    }
+  }
+
+  @override
   Future<bool> initialize(
     Future<void> Function() requestExit,
     void Function(bool) availabilityChanged,

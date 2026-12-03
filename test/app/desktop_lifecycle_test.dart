@@ -6,6 +6,24 @@ import 'package:netpouch/core/ports/desktop_host.dart';
 
 /// 不销毁测试进程，记录外壳调用顺序，模拟菜单与设置页同时发起退出。
 class DesktopHostStub implements DesktopHost {
+  bool primary = true;
+  int claimed = 0, shown = 0, closing = 0;
+  @override
+  Future<bool> claimInstance(String directory) async {
+    claimed++;
+    return primary;
+  }
+
+  @override
+  Future<void> showWindow() async {
+    shown++;
+  }
+
+  @override
+  Future<void> beginExit() async {
+    closing++;
+  }
+
   Future<void> Function()? exit;
   bool available = true, failExit = false, disposed = false;
   int initialized = 0, completed = 0, cancelled = 0;
