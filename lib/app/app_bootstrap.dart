@@ -29,6 +29,9 @@ import '../storage/terminal_identity_file_store.dart';
 import 'app_shell.dart';
 import 'app_runtime.dart';
 import 'network_preparation.dart';
+import '../core/ports/desktop_host.dart';
+import '../platform/windows_desktop_host.dart';
+import 'desktop_lifecycle.dart';
 
 /// 一次应用会话持有的资源；重试网络复用身份和清单，只替换运行时。
 typedef AppSession = ({
@@ -51,6 +54,7 @@ class AppBootstrap extends StatefulWidget {
     this.openSharedFilesStore,
     this.createPublisher,
     this.createDiscovery,
+    this.desktopHost,
   });
 
   final NetworkPreparation? networkPreparation;
@@ -58,6 +62,7 @@ class AppBootstrap extends StatefulWidget {
   final PeerServicePublisher? Function(NetworkPreparationResult)?
   createPublisher;
   final PeerDiscovery? Function(NetworkPreparationResult)? createDiscovery;
+  final DesktopHost? desktopHost;
 
   @override
   State<AppBootstrap> createState() => _AppBootstrapState();
@@ -67,6 +72,8 @@ class _AppBootstrapState extends State<AppBootstrap> {
   late Future<AppSession> _session = _restore();
   AppSession? _activeSession;
   late final AppLifecycleListener _lifecycleListener;
+  DesktopLifecycle? _desktop;
+  Future<void>? _shutdownTask;
   bool _exiting = false;
   bool _retryingNetwork = false;
   Future<void>? _networkRetry;
@@ -77,15 +84,41 @@ class _AppBootstrapState extends State<AppBootstrap> {
   @override
   void initState() {
     super.initState();
+    final host =
+        widget.desktopHost ??
+        (Platform.isWindows ? WindowsDesktopHost() : null);
+    if (host != null) {
+      _desktop = DesktopLifecycle(host, shutdown: _shutdown);
+      _desktop!.addListener(_desktopChanged);
+      unawaited(_desktop!.initialize());
+    }
     _lifecycleListener = AppLifecycleListener(
       onExitRequested: () async {
-        _exiting = true;
-        final session = _activeSession;
-        if (session != null) await _closeSession(session);
+        await _shutdown();
         return AppExitResponse.exit;
       },
     );
   }
+
+  void _desktopChanged() {
+    if (mounted) setState(() {});
+  }
+
+  /// 启动中退出也等待恢复流程释放身份锁；网络重试与正常退出共用清理路径。
+  Future<void> _shutdown() => _shutdownTask ??=
+      (() async {
+        _exiting = true;
+        try {
+          await _session;
+        } catch (_) {
+          /* 启动失败由恢复流程清理已获得的资源。 */
+        }
+        final session = _activeSession;
+        if (session != null) await _closeSession(session);
+      }()).catchError((Object error, StackTrace stack) {
+        _shutdownTask = null;
+        Error.throwWithStackTrace(error, stack);
+      });
 
   /// 先获取身份锁再读取身份；任何中途失败都释放已获得的资源。
   Future<AppSession> _restore() async {
@@ -413,13 +446,41 @@ class _AppBootstrapState extends State<AppBootstrap> {
   void dispose() {
     _exiting = true;
     _lifecycleListener.dispose();
-    final session = _activeSession;
-    if (session != null) unawaited(_closeSession(session));
+    _desktop?.removeListener(_desktopChanged);
+    _desktop?.dispose();
+    unawaited(
+      _shutdown().catchError((Object error) {
+        debugPrint('退出清理未完成：$error');
+      }),
+    );
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    // 清理开始后不再展示可操作的业务模型，退出失败也只能重试退出。
+    if (_exiting && _desktop != null) {
+      return Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(_desktop!.error ?? '正在退出'),
+                if (_desktop!.error != null) ...[
+                  const SizedBox(height: 12),
+                  FilledButton(
+                    onPressed: _desktop!.exiting ? null : _desktop!.requestExit,
+                    child: const Text('重试退出'),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      );
+    }
     return FutureBuilder<AppSession>(
       future: _session,
       builder: (context, snapshot) {
@@ -436,6 +497,13 @@ class _AppBootstrapState extends State<AppBootstrap> {
                 subscriptionsRepository: session.subscriptions,
                 downloads: session.downloads,
                 history: session.history,
+                onExit: _desktop?.requestExit,
+                exiting: _desktop?.exiting ?? false,
+                desktopWarning:
+                    _desktop?.error ??
+                    (_desktop != null && !_desktop!.ready
+                        ? '托盘不可用，关闭窗口将退出程序'
+                        : null),
                 sharedSources: session.runtime.sharedSources,
                 terminalRepository: session.terminal,
                 networkStatus: _networkStatus(session),

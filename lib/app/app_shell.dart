@@ -82,6 +82,9 @@ class AppShell extends StatefulWidget {
     this.sharedSources,
     this.downloads,
     this.history,
+    this.onExit,
+    this.exiting = false,
+    this.desktopWarning,
     this.networkStatus = AppNetworkStatus.localMode,
     this.verifiedPeers = const [],
     this.onRetryNetwork,
@@ -99,6 +102,9 @@ class AppShell extends StatefulWidget {
   final SharedSourcesService? sharedSources;
   final DownloadsViewModel? downloads;
   final TransferHistoryRepository? history;
+  final Future<void> Function()? onExit;
+  final bool exiting;
+  final String? desktopWarning;
   final TerminalIdentityRepository terminalRepository;
   final SubscriptionsRepository? subscriptionsRepository;
   final AppNetworkStatus networkStatus;
@@ -152,6 +158,9 @@ class _AppShellState extends State<AppShell> {
               isActive: _selectedIndex == 0,
             ),
             SettingsPage(
+              onExit: widget.onExit,
+              exiting: widget.exiting,
+              desktopWarning: widget.desktopWarning,
               history: widget.history,
               key: _settingsKey,
               terminalRepository: widget.terminalRepository,

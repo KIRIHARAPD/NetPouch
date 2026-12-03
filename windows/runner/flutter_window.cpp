@@ -1,6 +1,8 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <flutter/standard_method_codec.h>
+#include "resource.h"
 
 #include "flutter/generated_plugin_registrant.h"
 
@@ -25,6 +27,26 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  desktop_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "netpouch/desktop",
+      &flutter::StandardMethodCodec::GetInstance());
+  desktop_tray_ = std::make_unique<DesktopTray>(GetHandle(),
+      LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON)), [this]() {
+        desktop_channel_->InvokeMethod("requestExit", nullptr);
+      });
+  desktop_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    if (call.method_name() == "initialize") {
+      result->Success(flutter::EncodableValue(desktop_tray_->Initialize()));
+    } else if (call.method_name() == "completeExit") {
+      if (desktop_tray_->CompleteExit()) result->Success();
+      else result->Error("exit_failed", "无法退出程序");
+    } else if (call.method_name() == "cancelExit") {
+      desktop_tray_->CancelExit();
+      result->Success();
+    } else {
+      result->NotImplemented();
+    }
+  });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -40,6 +62,8 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  desktop_tray_ = nullptr;
+  desktop_channel_ = nullptr;
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -51,6 +75,16 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // 先处理关闭隐藏，不能把普通关闭交给 Flutter 当成退出请求。
+  if (desktop_tray_) {
+    const bool was_ready = desktop_tray_->ready();
+    const auto result = desktop_tray_->HandleMessage(message, wparam, lparam);
+    if (desktop_tray_ && desktop_channel_ && was_ready != desktop_tray_->ready()) {
+      desktop_channel_->InvokeMethod("availabilityChanged",
+          std::make_unique<flutter::EncodableValue>(desktop_tray_->ready()));
+    }
+    if (result) return *result;
+  }
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

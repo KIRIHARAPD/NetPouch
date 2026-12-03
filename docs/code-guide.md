@@ -2,6 +2,12 @@
 
 手写代码中的中文注释说明职责、关键步骤和限制。后续新增代码遵循同一约定；Flutter 和插件生成文件保持原样。
 
+Windows 托盘阅读顺序：`windows/runner/desktop_tray → flutter_window → WindowsDesktopHost → DesktopLifecycle → AppBootstrap._shutdown`。原生层管理通知区图标、显示 / 隐藏和菜单，通道只传递退出及托盘可用性；Dart 合并重复退出，等待会话收束后回复 `completeExit`，原生层再投递销毁窗口消息。普通关闭仅在托盘可用时隐藏，保持同一 Flutter 引擎、HTTP 和下载服务；托盘失败则保留正常关闭行为，Explorer 重建失败时主动显示窗口。
+
+设置页和托盘的“退出程序”共用清理入口。启动中退出先等待恢复流程清理，网络重试中退出等待替换流程停止；随后按现有顺序等待运行时、下载 / 更新任务、历史、订阅、共享清单及身份锁。清理开始后只显示退出页，失败显示中文提示并允许重试，不返回已关闭的业务模型；原生退出命令失败时复用已完成的业务清理。清理成功前不销毁窗口，页面销毁不取消已经接纳的退出。系统强杀、注销、休眠及恢复归 8.4，本增量不承诺处理这些系统事件。
+
+原生通知区实现参考 [Windows 通知区说明](https://learn.microsoft.com/en-us/windows/win32/shell/notification-area) 与 [Shell_NotifyIcon](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyiconw)，Windows 通道参考 [Flutter 平台通道](https://docs.flutter.dev/platform-integration/platform-channels)。新增 `test/windows` 独立 CMake / CTest 项目，使用隐藏宿主窗口及通知区替身验证消息，不修改真实 Explorer，不依赖 Flutter 插件；它不包含在 `flutter test` 的 Dart 测试计数中。
+
 传输历史阅读顺序：`TransferRecord → TransferHistoryRepository → FileContentSender / FileDownloadService → AppBootstrap`。模型定义记录含义，仓库串行保存，收发服务报告本机观察结果，启动层恢复同一终端的记录并在收发服务退出后关闭历史。网络重试只替换运行时，不新建历史仓库。
 
 查询入口为设置中的 `TransferHistoryPanel`，由 `TransferHistoryViewModel` 保存方向筛选和页码，订阅会话历史变化。详情展开显示完整任务 / 尝试 / 来源身份、请求区段、计数完整性、结果、时间、耗时及本机位置；时间转换为系统本地时间，仅展示时转换，不修改 UTC 存储。
@@ -19,6 +25,9 @@
 | `lib/main.dart`、`app/app.dart` | 启动 Flutter，设置应用主题和启动页 |
 | `app/app_bootstrap.dart` | 获取身份锁、恢复本机清单、准备网络、创建运行时，处理重试和退出 |
 | `app/app_runtime.dart` | 持有 HTTP、发布器、发现器及发现记录管理器，统一管理生命周期 |
+| `app/desktop_lifecycle.dart`、`core/ports/desktop_host.dart` | 合并显式退出，等待业务清理，隔离桌面外壳接口 |
+| `platform/windows_desktop_host.dart` | Windows 方法通道适配，接收托盘退出与可用性变化 |
+| `windows/runner/desktop_tray.*` | 原生托盘、中文菜单、窗口隐藏 / 恢复、Explorer 重建与最终销毁 |
 | `core/discovery/` | 核验候选地址，隔离旧结果，按终端 ID 合并多条服务记录 |
 | `features/workspace/terminal_selection_view_model.dart` | 保存终端选择，处理改名、换址及记录消失后的回退 |
 | `features/workspace/remote_files_view_model.dart` | 加载选中终端的共享清单，隔离快速切换和地址变化后的迟到响应 |

@@ -1,0 +1,61 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:netpouch/platform/windows_desktop_host.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  const channel = MethodChannel('netpouch/desktop-test');
+  const codec = StandardMethodCodec();
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  Future<void> native(String method, [Object? arguments]) async {
+    final reply = Completer<void>();
+    messenger.handlePlatformMessage(
+      channel.name,
+      codec.encodeMethodCall(MethodCall(method, arguments)),
+      (_) => reply.complete(),
+    );
+    await reply.future;
+  }
+
+  tearDown(() => messenger.setMockMethodCallHandler(channel, null));
+  test('通道注册退出回调，收到托盘重建结果时更新状态，完成和取消使用不同命令', () async {
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      return call.method == 'initialize' ? true : null;
+    });
+    final host = WindowsDesktopHost(channel: channel);
+    var exits = 0;
+    final states = <bool>[];
+    expect(
+      await host.initialize(() async {
+        exits++;
+      }, states.add),
+      true,
+    );
+    await native('requestExit');
+    await native('availabilityChanged', false);
+    await native('availabilityChanged', true);
+    await host.cancelExit();
+    await host.completeExit();
+    expect(exits, 1);
+    expect(states, [false, true]);
+    expect(calls, ['initialize', 'cancelExit', 'completeExit']);
+    host.dispose();
+    await native('requestExit');
+    expect(exits, 1);
+  });
+  test('通道不存在或系统拒绝托盘时返回不可用，不把错误当成后台已就绪', () async {
+    final host = WindowsDesktopHost(channel: channel);
+    expect(await host.initialize(() async {}, (_) {}), false);
+    messenger.setMockMethodCallHandler(
+      channel,
+      (_) async => throw PlatformException(code: 'tray_failed'),
+    );
+    expect(await host.initialize(() async {}, (_) {}), false);
+    host.dispose();
+  });
+}

@@ -11,10 +11,16 @@ class SettingsPage extends StatefulWidget {
   const SettingsPage({
     required this.terminalRepository,
     this.history,
+    this.onExit,
+    this.exiting = false,
+    this.desktopWarning,
     super.key,
   });
   final TerminalIdentityRepository terminalRepository;
   final TransferHistoryRepository? history;
+  final Future<void> Function()? onExit;
+  final bool exiting;
+  final String? desktopWarning;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -190,6 +196,18 @@ class _SettingsPageState extends State<SettingsPage> {
               if (widget.history != null) ...[
                 const SizedBox(height: 18),
                 TransferHistoryPanel(repository: widget.history!),
+              ],
+              if (widget.onExit != null) ...[
+                const SizedBox(height: 18),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: widget.exiting ? null : widget.onExit,
+                    icon: const Icon(Icons.exit_to_app, size: 18),
+                    label: Text(widget.exiting ? '正在退出' : '退出程序'),
+                  ),
+                ),
+                if (widget.desktopWarning != null) Text(widget.desktopWarning!),
               ],
             ],
           ),
