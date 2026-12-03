@@ -6,6 +6,7 @@ import '../core/models/terminal_identity.dart';
 import '../core/models/peer.dart';
 import '../core/terminal/terminal_identity_repository.dart';
 import '../core/subscriptions/subscriptions_repository.dart';
+import '../core/transfer/transfer_history_repository.dart';
 import '../features/settings/settings_page.dart';
 import '../features/workspace/workspace_page.dart';
 import '../features/workspace/downloads_view_model.dart';
@@ -80,6 +81,7 @@ class AppShell extends StatefulWidget {
     this.subscriptionsRepository,
     this.sharedSources,
     this.downloads,
+    this.history,
     this.networkStatus = AppNetworkStatus.localMode,
     this.verifiedPeers = const [],
     this.onRetryNetwork,
@@ -96,6 +98,7 @@ class AppShell extends StatefulWidget {
   final SharedFilesRepository sharedFilesRepository;
   final SharedSourcesService? sharedSources;
   final DownloadsViewModel? downloads;
+  final TransferHistoryRepository? history;
   final TerminalIdentityRepository terminalRepository;
   final SubscriptionsRepository? subscriptionsRepository;
   final AppNetworkStatus networkStatus;
@@ -149,6 +152,7 @@ class _AppShellState extends State<AppShell> {
               isActive: _selectedIndex == 0,
             ),
             SettingsPage(
+              history: widget.history,
               key: _settingsKey,
               terminalRepository: widget.terminalRepository,
             ),

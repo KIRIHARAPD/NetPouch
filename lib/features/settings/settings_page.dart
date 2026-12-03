@@ -2,12 +2,19 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../app/app_theme.dart';
 import '../../core/terminal/terminal_identity_repository.dart';
+import '../../core/transfer/transfer_history_repository.dart';
 import 'settings_view_model.dart';
+import 'transfer_history_panel.dart';
 
 /// 展示名称表单与完整终端 ID，控制器保留尚未保存的用户输入。
 class SettingsPage extends StatefulWidget {
-  const SettingsPage({required this.terminalRepository, super.key});
+  const SettingsPage({
+    required this.terminalRepository,
+    this.history,
+    super.key,
+  });
   final TerminalIdentityRepository terminalRepository;
+  final TransferHistoryRepository? history;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -44,6 +51,7 @@ class _SettingsPageState extends State<SettingsPage> {
         return ListenableBuilder(
           listenable: _viewModel,
           builder: (context, child) => ListView(
+            key: const PageStorageKey('settings-scroll'),
             padding: EdgeInsets.all(compact ? 12 : 24),
             children: [
               Text('设置', style: Theme.of(context).textTheme.headlineSmall),
@@ -179,6 +187,10 @@ class _SettingsPageState extends State<SettingsPage> {
                   ],
                 ),
               ),
+              if (widget.history != null) ...[
+                const SizedBox(height: 18),
+                TransferHistoryPanel(repository: widget.history!),
+              ],
             ],
           ),
         );

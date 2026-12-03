@@ -4,11 +4,15 @@
 
 传输历史阅读顺序：`TransferRecord → TransferHistoryRepository → FileContentSender / FileDownloadService → AppBootstrap`。模型定义记录含义，仓库串行保存，收发服务报告本机观察结果，启动层恢复同一终端的记录并在收发服务退出后关闭历史。网络重试只替换运行时，不新建历史仓库。
 
+查询入口为设置中的 `TransferHistoryPanel`，由 `TransferHistoryViewModel` 保存方向筛选和页码，订阅会话历史变化。详情展开显示完整任务 / 尝试 / 来源身份、请求区段、计数完整性、结果、时间、耗时及本机位置；时间转换为系统本地时间，仅展示时转换，不修改 UTC 存储。
+
+清理流程：`捕获当前筛选所有页的已结束记录 ID → 显示数量并确认 → removeFinished → 唯一写入器保存排除这些 ID 的快照 → 成功后移除内存条目及释放预算`。等待确认或写入期间的新记录、原先活动但后来结束的记录均保留；失败不发布删除，普通补写也不暗中重试删除。清理不访问用户文件、备份、断点或订阅，关闭页面不打断仓库已经接纳的保存。所有历史持久化继续共用唯一写入器，退出等待已接纳的清理。
+
 `taskId` 表示一次逻辑下载，`attemptId` 表示一次内容请求；每条本机记录另有独立 `id`，远端重用自报标识也不会覆盖旧条目。自动重试在循环外确定任务号，检查点 v4 及新版任务意图保存任务号；检查点还保存 `staging`，避免覆盖流程的中间文件被统计成最终保存。读旧检查点仍兼容 v1 / v2 / v3，没有旧关联号时不猜测历史对应关系。
 
 接收计数是本次响应流实际观察的字节，发送计数是交给响应流的字节，不含已保留的本地前缀；缓冲、重试及取消可能让双方计数不同，不能直接相加当成有效文件大小。HTTP 请求结束、内部副本校验、最终提交和恢复核验分别记录；只有最终保存动作计入 `isFileSaved`。时间保存 UTC，耗时使用单调计时；重启发现未结束记录时标为“结束状态未知”，不伪造结束时间和完整计数。
 
-历史保存至 `transfer_history.json`（v1），采用最多一个写入和一份待保存快照；失败保留内存和中文告警，不让磁盘等待阻塞数据传输。上限为 10000 条 / 16 MiB，预留记录结束字段空间，到上限保留全部旧记录并暂停新增；损坏或其他本机身份的记录只读保留，不覆盖为空。退出尽力排空，写入持续失败时不承诺历史已持久化；实际传输结果保持独立。下一小节接入查询和告警展示，当前不新增历史页面。
+历史保存至 `transfer_history.json`（v1），采用最多一个写入和一份待保存快照；失败保留内存和中文告警，不让磁盘等待阻塞数据传输。上限为 10000 条 / 16 MiB，预留记录结束字段空间，到上限保留全部旧记录并暂停新增；损坏或其他本机身份的记录只读保留，不覆盖为空。退出尽力排空，写入持续失败时不承诺历史已持久化；实际传输结果保持独立。设置页已接入查询及告警展示，查询模型订阅仓库变化，按开始时间及记录 ID 稳定倒序，每页 10 条，筛选回首页，清理后校正页码。
 
 | 入口或模块 | 功能和目的 |
 | --- | --- |
@@ -33,6 +37,8 @@
 | `core/transfer/file_download_service.dart`、`byte_range.dart` | 重读清单、校验前缀、顺序区段与整文件；协调暂停、恢复和提交 |
 | `core/models/transfer_record.dart` | 本机收发观察记录，区分内容请求、内部接收副本、最终保存及恢复核验 |
 | `core/transfer/transfer_history_repository.dart` | 关联任务与尝试，合并异步写入，容量保护、恢复中断标记和中文告警 |
+| `features/settings/transfer_history_view_model.dart` | 按收发方向筛选、倒序分页、实时更新和按确认快照清理 |
+| `features/settings/transfer_history_panel.dart` | 设置页历史列表、详情、中文异常及清理确认，适配窄屏和放大文字 |
 | `core/ports/transfer_history_store.dart`、`storage/transfer_history_json_store.dart` | 独立历史存储接口及有界 JSON 快照，损坏保留、不自动删旧记录 |
 | `core/models/local_copy.dart`、`core/transfer/local_copies_repository.dart` | 保存接收时的路径、来源版本、大小与摘要，同版本多路径各有基线 |
 | `core/ports/local_copies_store.dart`、`storage/local_copies_json_store.dart` | 本地副本基线的持久化接口和有界 JSON 读写 |

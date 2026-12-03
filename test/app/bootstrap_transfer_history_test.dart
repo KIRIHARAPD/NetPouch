@@ -130,6 +130,11 @@ void main() {
       expect(session.history.records.single.id, recordId);
       expect(session.history.records.single.observedBytes, 3);
       expect(session.history.hasUnsavedChanges, false);
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('传输历史'));
+      await tester.pumpAndSettle();
+      expect(find.text('发送请求 · 数据已发送'), findsOneWidget);
       expect(tester.takeException(), isNull);
     } finally {
       if (session != null) await close(tester, session);

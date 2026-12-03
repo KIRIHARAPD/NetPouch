@@ -43,6 +43,12 @@ class TransferHistoryRepository {
   int _budget = 32;
   Future<void>? _writer;
   Future<void>? _closing;
+  final _changes = StreamController<void>.broadcast();
+  _HistoryRemoval? _removal;
+  Stream<void> get changes => _changes.stream;
+  bool get canWrite => _ready && !_readOnly && !_closed && !_closeRequested;
+  bool get saveFailed => _saveFailed;
+  bool get isSaving => _writer != null;
   List<TransferRecord> get records => List.unmodifiable(_records.values);
   bool get hasUnsavedChanges => _dirty;
   String? get warning => _readOnly
@@ -88,6 +94,28 @@ class TransferHistoryRepository {
       _reserved.clear();
       _notes.clear();
     }
+    _notify();
+  }
+
+  void _notify() {
+    if (!_changes.isClosed) _changes.add(null);
+  }
+
+  /// 只清理由确认快照指定的已结束条目，保存成功后才从内存移除。
+  /// 与传输共用唯一写入器；等待期间新增或结束的记录不会被扩大清理范围。
+  Future<bool> removeFinished(Set<String> ids) {
+    if (!canWrite || _removal != null) return Future.value(false);
+    final selected = ids.where((id) {
+      final record = _records[id];
+      return record != null && record.result != TransferResult.active;
+    }).toSet();
+    if (selected.isEmpty) return Future.value(true);
+    final removal = _HistoryRemoval(selected);
+    _removal = removal;
+    _dirty = true;
+    _schedule();
+    _notify();
+    return removal.done.future;
   }
 
   int _cost(TransferRecord record) =>
@@ -148,6 +176,7 @@ class TransferHistoryRepository {
       final cost = _cost(record);
       if (_records.length >= maxRecords || _budget + cost > maxBytes) {
         _limited = true;
+        _notify();
         return null;
       }
       _records[record.id] = record;
@@ -155,9 +184,11 @@ class TransferHistoryRepository {
       _budget += cost;
       _dirty = true;
       _schedule();
+      _notify();
       return HistoryOperation._(this, record);
     } catch (_) {
       _saveFailed = true;
+      _notify();
       return null;
     }
   }
@@ -221,14 +252,17 @@ class TransferHistoryRepository {
       if (utf8.encode(jsonEncode(next.toJson())).length + 1 >
           _reserved[next.id]!) {
         _limited = true;
+        _notify();
         return;
       }
       _records[next.id] = next;
       _indexNote(next);
       _dirty = true;
       _schedule();
+      _notify();
     } catch (_) {
       _saveFailed = true;
+      _notify();
     }
   }
 
@@ -240,18 +274,41 @@ class TransferHistoryRepository {
       try {
         while (_dirty) {
           _dirty = false;
-          final snapshot = records;
+          final removal = _removal;
+          final snapshot = records
+              .where((r) => !(removal?.ids.contains(r.id) ?? false))
+              .toList();
           try {
             await store.save(snapshot);
             _saveFailed = false;
+            if (removal != null) {
+              for (final id in removal.ids) {
+                _records.remove(id);
+                _budget -= _reserved.remove(id) ?? 0;
+              }
+              _notes.clear();
+              for (final r in _records.values) {
+                _indexNote(r);
+              }
+              _limited = _records.length >= maxRecords || _budget >= maxBytes;
+              _removal = null;
+              removal.done.complete(true);
+            }
+            _notify();
           } catch (_) {
             _dirty = true;
             _saveFailed = true;
+            // 清理失败保留原条目，下次普通补写不会暗中重试删除。
+            final failedRemoval = _removal;
+            _removal = null;
+            failedRemoval?.done.complete(false);
+            _notify();
             break;
           }
         }
       } finally {
         _writer = null;
+        _notify();
         done.complete();
       }
     }());
@@ -270,8 +327,15 @@ class TransferHistoryRepository {
     return _closing ??= () async {
       await flush();
       _closed = true;
+      unawaited(_changes.close());
     }();
   }
+}
+
+class _HistoryRemoval {
+  _HistoryRemoval(this.ids);
+  final Set<String> ids;
+  final done = Completer<bool>();
 }
 
 /// 只在内存累计本次新字节，结束时一次更新；进程中断时不会把初始零计数冒充准确总量。

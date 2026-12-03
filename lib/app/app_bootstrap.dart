@@ -435,6 +435,7 @@ class _AppBootstrapState extends State<AppBootstrap> {
                 sharedFilesRepository: session.sharedFiles,
                 subscriptionsRepository: session.subscriptions,
                 downloads: session.downloads,
+                history: session.history,
                 sharedSources: session.runtime.sharedSources,
                 terminalRepository: session.terminal,
                 networkStatus: _networkStatus(session),
